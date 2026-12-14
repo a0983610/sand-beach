@@ -1,5 +1,5 @@
 /* ============================================================
-   tools.js — 四種玩沙工具：Q 版的樣子、動畫、粒子，按下去叫 sim.js 改格子（見 開發筆記 D015、D018、D019）
+   tools.js — 玩沙工具：Q 版的樣子、動畫、粒子，按下去叫 sim.js 改格子（見 開發筆記 D015、D018、D019、D020）
    classic script，掛在 window.Tools。工具的座標系：+Y 朝上（握把）、-Y 是尖端、+Z 朝玩家
    ============================================================ */
 (function () {
@@ -10,6 +10,10 @@ const TS = 1.5;                  // 鏟子、手、水桶放大幾倍（Q 版大
 const SHOVEL_R = 4.3;            // 一鏟挖多大
 const BUCKET_CAP = 255 * 110;    // 水桶裝多少水
 const POUR_PER_SEC = 255 * 85;   // 一秒倒多少（照時間算，不管一秒幾幀都一樣）
+const SIEVE_DIG_R = 4.0;         // 篩子舀一次多大
+const SIEVE_R = 5.5;             // 篩子灑沙的範圍（半徑）
+const SIFT_PER_SEC = 255 * 70;   // 篩子一秒灑多少
+const HOSE_PER_SEC = 255 * 110;  // 水管一秒噴多少（水用不完）
 
 const easeOut = t => 1 - (1 - t) * (1 - t);
 const easeIn = t => t * t;
@@ -89,6 +93,71 @@ function makeBucket(waterMat) {
   fish.rotation.x = 0.15;                      // 桶壁往上張開，貼紙跟著朝下一點
   g.add(fish);
   g.userData = { water };
+  return g;
+}
+/* ---------- 耙子：耙齒的間距跟 sim.RAKE 一樣（耙出來的溝對得上齒），所以耙子不跟著相機縮放 ---------- */
+function makeRake(rk) {
+  const g = new THREE.Group();
+  const green = plastic(0x6fd64f), orange = plastic(0xff9f43);
+  const gap = rk.gap / TS, n = rk.tines;
+  const head = part(new THREE.CapsuleGeometry(0.75, (n - 1) * gap + 0.4, 6, 14), green);
+  head.rotation.z = Math.PI / 2; head.position.y = 0.95;
+  g.add(head);
+  const tine = new THREE.CapsuleGeometry(0.42, 1.5, 4, 10);
+  for (let k = 0; k < n; k++) { const t = part(tine, green, OUT_THIN); t.position.set((k - (n - 1) / 2) * gap, -0.5, 0); g.add(t); }
+  const neck = part(new THREE.CylinderGeometry(0.65, 1.05, 1.6, 14), green); neck.position.y = 2.3;
+  const handle = part(new THREE.CapsuleGeometry(0.62, 11, 6, 12), orange); handle.position.y = 9.2;
+  const knob = part(new THREE.SphereGeometry(1.0, 16, 12), plastic(0xffffff, 0.5), OUT_THIN); knob.position.y = 15.6;
+  g.add(neck, handle, knob);
+  g.userData = { tip: 1.67 };                   // 齒尖在原點下面多遠（放在沙面上用）
+  return g;
+}
+/* ---------- 篩子：粉紅的圈＋白色網子，裝了沙看得到 ---------- */
+function gridTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const x = c.getContext('2d');
+  x.strokeStyle = '#fff'; x.lineWidth = 5;
+  for (let k = 8; k < 128; k += 16) { x.beginPath(); x.moveTo(k, 0); x.lineTo(k, 128); x.moveTo(0, k); x.lineTo(128, k); x.stroke(); }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(1.5, 1.5);
+  return t;
+}
+function makeSieve() {
+  const g = new THREE.Group();
+  const pink = new THREE.MeshStandardMaterial({ color: 0xff7eb6, roughness: 0.32, side: THREE.DoubleSide });
+  const wall = part(new THREE.CylinderGeometry(4.3, 4.0, 2.2, 32, 1, true), pink);
+  const rim = part(new THREE.TorusGeometry(4.3, 0.5, 10, 32), plastic(0xffb0d4), OUT_THIN); rim.rotation.x = Math.PI / 2; rim.position.y = 1.1;
+  const net = new THREE.Mesh(new THREE.CircleGeometry(4.0, 32), new THREE.MeshStandardMaterial({ color: 0xffffff, map: gridTexture(), transparent: true, alphaTest: 0.3, side: THREE.DoubleSide, roughness: 0.6 }));
+  net.rotation.x = -Math.PI / 2; net.position.y = -1.0;
+  const ear = new THREE.TorusGeometry(1.0, 0.35, 8, 16, Math.PI);
+  const e1 = part(ear, pink, OUT_THIN); e1.rotation.set(Math.PI / 2, 0, -Math.PI / 2); e1.position.set(4.3, 0.6, 0);
+  const e2 = part(ear, pink, OUT_THIN); e2.rotation.set(Math.PI / 2, 0, Math.PI / 2); e2.position.set(-4.3, 0.6, 0);
+  const load = new THREE.Mesh(new THREE.SphereGeometry(3.7, 22, 10, 0, Math.PI * 2, 0, Math.PI / 2), new THREE.MeshStandardMaterial({ color: 0xe8c48a, roughness: 1 }));
+  load.position.y = -0.95; load.visible = false;
+  const star = new THREE.Mesh(new THREE.CircleGeometry(0.8, 5), plastic(0xffd23f, 0.5)); star.position.set(0, 0, 4.17); star.rotation.z = Math.PI / 2;
+  g.add(wall, rim, net, e1, e2, load, star);
+  g.userData = { load };
+  return g;
+}
+/* ---------- 水管：噴頭的出水口在原點、往 -Y 噴，後面拖一段捲捲的水管 ---------- */
+function makeHose() {
+  const g = new THREE.Group();
+  const yellow = plastic(0xffcf33), red = plastic(0xff5a5f);
+  const tip = part(new THREE.CylinderGeometry(0.8, 0.6, 1.3, 16), red); tip.position.y = 0.65;
+  const barrel = part(new THREE.CylinderGeometry(0.95, 0.85, 5, 18), yellow); barrel.position.y = 3.8;
+  const ring = part(new THREE.TorusGeometry(0.98, 0.3, 8, 18), red, OUT_THIN); ring.rotation.x = Math.PI / 2; ring.position.y = 1.5;
+  const grip = part(new THREE.CapsuleGeometry(0.8, 3.0, 6, 12), yellow); grip.position.set(0, 6.4, 1.7); grip.rotation.x = 1.0;
+  const trig = part(new THREE.CapsuleGeometry(0.3, 1.2, 4, 8), red, OUT_THIN); trig.position.set(0, 4.9, 1.7); trig.rotation.x = 0.6;
+  // 水管從握把尾巴出來，捲兩圈半往外拖
+  const p0 = new THREE.Vector3(0, 7.6, 3.6), D = new THREE.Vector3(0.75, 0.45, 0.5).normalize();
+  const U = new THREE.Vector3(0, 1, 0).cross(D).normalize(), V = D.clone().cross(U);
+  const pts = [];
+  for (let k = 0; k <= 60; k++) {
+    const t = k / 60, a = t * Math.PI * 5, rr = 1.7 * Math.min(1, t * 5);
+    pts.push(p0.clone().addScaledVector(D, t * 9).addScaledVector(U, Math.cos(a) * rr - rr).addScaledVector(V, Math.sin(a) * rr));
+  }
+  const tube = part(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 180, 0.5, 8, false), plastic(0x2fc2a0), OUT_THIN);
+  g.add(tip, barrel, ring, grip, trig, tube);
   return g;
 }
 
@@ -232,7 +301,7 @@ function create(ctx) {
   const sparkles = makeParticles(scene, 300, true);
 
   const bucketWaterMat = new THREE.MeshStandardMaterial({ color: 0x52c6ee, roughness: 0.1, transparent: true, opacity: 0.85, emissive: 0x0b4a6e, emissiveIntensity: 0.35 });
-  const models = { shovel: makeShovel(), hand: makeHand(), bucket: makeBucket(bucketWaterMat) };
+  const models = { shovel: makeShovel(), hand: makeHand(), bucket: makeBucket(bucketWaterMat), rake: makeRake(sim.RAKE), sieve: makeSieve(), hose: makeHose() };
   const moldGeo = {}, molds = {};
   for (const id of Object.keys(sim.MOLDS)) { moldGeo[id] = moldGeometry(sim, sim.MOLDS[id]); molds[id] = makeMold(moldGeo[id], id); }
 
@@ -241,20 +310,22 @@ function create(ctx) {
     { id: 'shovel', obj: models.shovel, view: new THREE.Vector3(0.6, 0.15, 1) },
     { id: 'hand', obj: models.hand, view: new THREE.Vector3(0.3, 1, 0.5) },
     { id: 'bucket', obj: models.bucket, view: new THREE.Vector3(0.2, 0.5, 1) },
+    { id: 'rake', obj: models.rake, view: new THREE.Vector3(0.25, 0.35, 1) },
+    { id: 'sieve', obj: models.sieve, view: new THREE.Vector3(0.1, 0.9, 1) },
+    { id: 'hose', obj: models.hose, view: new THREE.Vector3(1, 0.3, 0.45) },
   ];
   for (const id of Object.keys(molds)) iconItems.push({ id: 'mold-' + id, obj: molds[id], view: new THREE.Vector3(0.5, 0.75, 1) });
-  models.shovel.userData.load.visible = true;
+  models.shovel.userData.load.visible = true; models.sieve.userData.load.visible = true;
   const icons = renderIcons(iconItems);
-  models.shovel.userData.load.visible = false;
+  models.shovel.userData.load.visible = false; models.sieve.userData.load.visible = false;
   icons.mold = icons['mold-tower'];
 
   /* 每個工具外面包一層「手」：位置、朝向由這層決定，動畫改裡面那層 */
   const holders = {};
-  for (const id of ['shovel', 'hand', 'bucket', 'mold']) {
+  for (const id of ['shovel', 'hand', 'bucket', 'mold', 'rake', 'sieve', 'hose']) {
     const h = new THREE.Group(); h.visible = false; scene.add(h); holders[id] = h;
+    if (models[id]) { h.add(models[id]); h.scale.setScalar(TS); }
   }
-  holders.shovel.add(models.shovel); holders.hand.add(models.hand); holders.bucket.add(models.bucket);
-  holders.shovel.scale.setScalar(TS); holders.hand.scale.setScalar(TS); holders.bucket.scale.setScalar(TS);
   for (const id of Object.keys(molds)) { molds[id].visible = false; holders.mold.add(molds[id]); }
 
   /* 模具的沙子預覽（透明）＋地上的圈 */
@@ -268,16 +339,23 @@ function create(ctx) {
   const streamMat = new THREE.MeshStandardMaterial({ color: 0x7fd8f7, transparent: true, opacity: 0.7, roughness: 0.1, emissive: 0x0b4a6e, emissiveIntensity: 0.3, depthWrite: false });
   const stream = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.85, 1, 12, 1, true), streamMat);
   stream.visible = false; scene.add(stream);
+  /* 水管噴出去的水：一條拋物線，每幀照噴頭、目標重做 */
+  const arc = new THREE.Mesh(new THREE.BufferGeometry(), streamMat);
+  arc.visible = false; arc.frustumCulled = false; scene.add(arc);
+  const arcCurve = new THREE.QuadraticBezierCurve3(new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3());
 
   const st = {
     tool: 'shovel', mold: 'tower', moldTurn: 0,
     load: { mass: 0, wet: 0 },
+    sieve: { mass: 0, wet: 0 },
+    needRelease: false,         // 篩子剛舀完：放開滑鼠再按才開始灑（不然會灑回原地）
+    rakeLast: null, rakeDir: new THREE.Vector3(0, 0, 1),
     water: BUCKET_CAP * 0.6,
     anim: null,                 // 正在播的動畫 { kind, t, dur, hit, ... }
     patCool: 0, bob: 0,
     lastHit: null,
   };
-  const v1 = new THREE.Vector3(), v2 = new THREE.Vector3(), v3 = new THREE.Vector3(), vR = new THREE.Vector3();
+  const v1 = new THREE.Vector3(), v2 = new THREE.Vector3(), v3 = new THREE.Vector3(), vR = new THREE.Vector3(), vA = new THREE.Vector3();
   const Y = new THREE.Vector3(), Z = new THREE.Vector3(), X = new THREE.Vector3(), M4 = new THREE.Matrix4();
 
   /* 讓工具的 +Y 對齊 up、+Z 盡量朝 fwd */
@@ -301,7 +379,8 @@ function create(ctx) {
     st.tool = t;
     st.anim = null;
     for (const id in holders) holders[id].visible = false;
-    ghost.visible = false; ring.visible = false; stream.visible = false;
+    ghost.visible = false; ring.visible = false; stream.visible = false; arc.visible = false;
+    st.rakeLast = null;
   }
   function setMold(id) {
     st.mold = id;
@@ -318,9 +397,10 @@ function create(ctx) {
     st.patCool -= dt;
     const tool = st.tool;
     const holder = holders[tool];
-    const hit = tool === 'bucket' ? ptr.hitW : ptr.hit;
+    const hit = tool === 'bucket' || tool === 'hose' ? ptr.hitW : ptr.hit;
     const usable = hit && (hit.inGrid || (tool === 'bucket' && hit.kind === 'sea'));
     let msg = null;
+    if (!ptr.down) st.needRelease = false;
 
     // 動畫中：照動畫走，不跟著滑鼠；這時候點的先記著，播完馬上接著做（小朋友會連點）
     if (st.anim) {
@@ -330,11 +410,11 @@ function create(ctx) {
     }
     if (st.queued) { st.queued = false; ptr.pressed = true; }
 
-    if (!hit) { holder.visible = false; ghost.visible = false; ring.visible = false; stream.visible = false; return hint(); }
+    if (!hit) { holder.visible = false; ghost.visible = false; ring.visible = false; stream.visible = false; arc.visible = false; st.rakeLast = null; return hint(); }
     holder.visible = true;
-    // 工具跟著相機遠近縮放：拉近時不會大到擋住沙堡（模具不縮，要跟壓出來的沙一樣大）
+    // 工具跟著相機遠近縮放：拉近時不會大到擋住沙堡（模具、耙子不縮，要跟壓出來的沙、耙出來的溝一樣大）
     const ks = ptr.toolScale || 1;
-    if (tool !== 'mold') holder.scale.setScalar(TS * ks);
+    if (tool !== 'mold' && tool !== 'rake') holder.scale.setScalar(TS * ks);
     toWorld(v1, hit.x, hit.y, hit.z);
     const n = v2.set(hit.nx, hit.ny, hit.nz);
     const fwd = ptr.fwd;
@@ -401,6 +481,61 @@ function create(ctx) {
       ghost.visible = usable; ghost.position.set(v1.x, v1.y - 1, v1.z); ghost.rotation.set(0, yaw, 0);
       ring.visible = false;
       if (ptr.pressed && usable) st.anim = { kind: 'stamp', t: 0, dur: 0.75, hit, p: v1.clone(), yaw, done: false };
+    } else if (tool === 'rake') {
+      // 按住拖：每移動 0.7 格耙一段；跳太遠（滑過沙堡、滑出去）就從新的地方重來
+      const raking = ptr.down && usable;
+      if (raking && st.rakeLast) {
+        const dx = hit.x - st.rakeLast.x, dz = hit.z - st.rakeLast.z, len = Math.hypot(dx, dz);
+        if (len > 12) st.rakeLast = { x: hit.x, z: hit.z };
+        else if (len >= 0.7) {
+          const moved = sim.rake(world, st.rakeLast.x, st.rakeLast.z, hit.x, hit.z, hit.y);
+          st.rakeDir.lerp(v3.set(dx / len, 0, dz / len), 0.5).normalize();
+          st.rakeLast = { x: hit.x, z: hit.z };
+          if (moved && Math.random() < 0.7) sandParts.emit(v1.x, v1.y + 0.5, v1.z, 3, sandColor, 6, 5, 40, 8);
+        }
+      } else if (raking) st.rakeLast = { x: hit.x, z: hit.z };
+      else { st.rakeLast = null; st.rakeDir.lerp(fwd, Math.min(1, dt * 4)).normalize(); }
+      // 耙齒排成一橫，跟拖的方向垂直；握把往拖的方向斜（像拉著耙子走，沒在拖的時候朝玩家）
+      const d = st.rakeDir;
+      const up = v3.copy(n).multiplyScalar(0.8).addScaledVector(d, 0.6).normalize();
+      vA.set(-d.z, 0, d.x);                       // 耙齒排的方向
+      orient(holder, up, vA.cross(up));
+      holder.position.copy(v1).addScaledVector(Y, models.rake.userData.tip * TS + (raking ? 0 : 1.6 + bob));
+    } else if (tool === 'sieve') {
+      // 空的：點沙子舀一篩；有沙：按住搖，沙從網子灑下來
+      orient(holder, v3.set(0, 1, 0), fwd);
+      const shaking = ptr.down && usable && st.sieve.mass > 0 && !st.needRelease;
+      holder.position.copy(v1).add(v3.set(0, (shaking ? 7 : 8.5) * ks + bob, 0));
+      models.sieve.position.set(shaking ? Math.sin(st.bob * 38) * 0.45 : 0, 0, shaking ? Math.cos(st.bob * 31) * 0.3 : 0);
+      setSieveLoad();
+      ring.visible = usable; placeRing(v1, v2.set(0, 1, 0), st.sieve.mass ? SIEVE_R : SIEVE_DIG_R);
+      if (shaking) {
+        const got = sim.sprinkle(world, hit.x, hit.z, Math.min(st.sieve.mass, SIFT_PER_SEC * dt), st.sieve.wet, SIEVE_R);
+        st.sieve.mass -= got;
+        if (st.sieve.mass < 1) st.sieve.mass = 0;
+        // 落下來的沙粒比地上的沙深一點，才看得出在灑
+        sandParts.emit(v1.x, v1.y + 6 * ks, v1.z, 7, st.sieve.wet > 150 ? 0xa97f4c : 0xc99a5e, 0.5, -2, 30, SIEVE_R * 1.5);
+      } else if (ptr.pressed && usable && !st.sieve.mass) {
+        st.anim = { kind: 'scoop', t: 0, dur: 0.5, hit, p: v1.clone(), done: false, dir: ptr.dir.clone() };
+      }
+    } else if (tool === 'hose') {
+      // 噴頭停在目標右上方，水畫一道弧線落在點的地方；水用不完
+      ring.visible = false;
+      const spraying = ptr.down && usable;
+      const P = v3.copy(v1).addScaledVector(right, 9 * ks).addScaledVector(fwd, 5 * ks);
+      P.y += (spraying ? 10 : 11) * ks + bob;
+      holder.position.copy(P);
+      const C = arcCurve.v1.copy(P).add(v1).multiplyScalar(0.5); C.y += 5 * ks;
+      orient(holder, vR.copy(P).sub(C), fwd);
+      if (spraying) {
+        arcCurve.v0.copy(P); arcCurve.v2.copy(v1);
+        arc.geometry.dispose();
+        arc.geometry = new THREE.TubeGeometry(arcCurve, 20, 0.5 * ks, 8, false);
+        arc.visible = true;
+        const amt = HOSE_PER_SEC * dt / 3;
+        for (let k = 0; k < 3; k++) sim.pour(world, hit.x + (Math.random() - 0.5) * 3, hit.y, hit.z + (Math.random() - 0.5) * 3, amt);
+        if (Math.random() < 0.7) sandParts.emit(v1.x, v1.y + 0.8, v1.z, 3, waterColor, 8, 8, 40, 3);
+      } else arc.visible = false;
     }
     hint();
   }
@@ -417,6 +552,15 @@ function create(ctx) {
     wm.position.y = -3.2 + lv * 6.1;
     const r = 3.35 + lv * 0.95;
     wm.scale.set(r, r, r);
+  }
+  function setSieveLoad() {
+    const ld = models.sieve.userData.load;
+    ld.visible = st.sieve.mass > 0;
+    if (ld.visible) {
+      const s = 0.45 + 0.55 * Math.min(1, st.sieve.mass / 40000);
+      ld.scale.set(s, s * 0.55, s);
+      ld.material.color.set(st.sieve.wet > 150 ? wetSandColor : sandColor);
+    }
   }
   function showStream(target) {
     const lip = v3.set(0, 3.3, -4.4);            // 往遠離玩家那邊倒，水從那一側的桶緣出來
@@ -487,6 +631,19 @@ function create(ctx) {
         ctx.onAction && ctx.onAction('fill', null);
       }
       setBucketLevel();
+    } else if (a.kind === 'scoop') {
+      // 篩子往下舀進沙裡、再抬起來
+      const dip = Math.sin(k * Math.PI);
+      holders.sieve.position.copy(a.p).add(v3.set(0, (8.5 - dip * 8) * (ptr.toolScale || 1), 0));
+      models.sieve.rotation.x = -0.35 * dip;
+      if (!a.done && k >= 0.5) {
+        a.done = true;
+        const r = sim.dig(world, a.hit.x, a.hit.y, a.hit.z, a.dir.x, a.dir.y, a.dir.z, SIEVE_DIG_R);
+        if (r.mass > 0) { st.sieve.mass = r.mass; st.sieve.wet = r.wet; st.needRelease = true; }
+        setSieveLoad();
+        sandParts.emit(a.p.x, a.p.y + 1, a.p.z, 30, r.wet > 150 ? wetSandColor : sandColor, 9, 12, 45, 4);
+        ctx.onAction && ctx.onAction('scoop', r);
+      }
     } else if (a.kind === 'stamp') {
       const holder = holders.mold, m = molds[st.mold];
       ghost.visible = false;
@@ -515,6 +672,7 @@ function create(ctx) {
       models.shovel.position.set(0, 0, 0); models.shovel.rotation.set(0, 0, 0);
       models.hand.scale.set(1, 1, 1);
       models.bucket.rotation.set(0, 0, 0);
+      models.sieve.rotation.set(0, 0, 0);
       for (const id in molds) { molds[id].scale.setScalar(1); molds[id].userData.mat.opacity = 0.92; }
     }
   }
@@ -525,6 +683,9 @@ function create(ctx) {
     if (t === 'shovel') s = st.load.mass ? '鏟子裡有沙！再點一下倒出來（濕濕的沙堆得比較高喔）' : '點一下沙子，挖一鏟起來';
     else if (t === 'hand') s = '按住滑過去，把沙拍平、拍實';
     else if (t === 'bucket') s = st.water > 1 ? '按住倒水；點海水或水窪可以裝水' : '水桶空了，點一下海水把它裝滿';
+    else if (t === 'rake') s = '按住拖過去，耙出一條一條的線（濕濕的沙耙得比較清楚）';
+    else if (t === 'sieve') s = st.sieve.mass ? '按住搖一搖，細細的沙會灑下來' : '點一下沙子，舀一篩沙';
+    else if (t === 'hose') s = '按住噴水，水管的水用不完喔';
     else s = '點沙灘壓出「' + sim.MOLDS[st.mold].name + '」！按 R 或 ↻ 轉方向';
     ctx.onHint && ctx.onHint(s);
   }

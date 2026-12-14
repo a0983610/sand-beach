@@ -70,6 +70,7 @@ async function main() {
     const wantRev = (libHead.match(/three\.js 0\.(\d+)\./) || [])[1];   // 期望值從檔頭讀，不寫死
     const srcMain = fs.readFileSync(path.join(ROOT, 'src', 'main.js'), 'utf8');
     const wantVer = (srcMain.match(/const VERSION = '([^']+)'/) || [])[1];
+    const wantTools = (srcMain.match(/\['\w+', '[^']+', '\d'\]/g) || []).length;   // TOOL_LIST 有幾把
     const WRITE = [1.375, -2.5, 1000.25, 0.125];
     await page.goto(fileUrl('index.html'));
     await page.waitForFunction(() => window.__sand && window.__sand.ready, null, { timeout: 60000 });
@@ -98,7 +99,7 @@ async function main() {
     ok('E1', '畫面角落的版本號＝程式的 VERSION', env.ver === wantVer && env.verText === 'v' + wantVer, env.verText + '（VERSION ' + wantVer + '）');
     ok('E1', '是 WebGL2', env.webgl2 === true, env.gpu);
     ok('E1', '浮點 render target 寫進去讀回來一樣', JSON.stringify(env.floatPx) === JSON.stringify(WRITE), '讀回 ' + JSON.stringify(env.floatPx));
-    ok('E1', '工具列 4 把、模具 ' + env.molds + ' 種', env.tools === 4 && env.molds === 4);
+    ok('E1', '工具列 ' + env.tools + ' 把（TOOL_LIST ' + wantTools + ' 把）、模具 ' + env.molds + ' 種', wantTools >= 7 && env.tools === wantTools && env.molds === 4);
 
     /* ---------- E2 畫得出東西：上面是天空或海（藍）、中間是沙（暖色） ---------- */
     console.log('E2 畫面');
@@ -197,6 +198,137 @@ async function main() {
     await page.waitForTimeout(200);
     const t8 = await totals();
     ok('E8', '按「整平沙灘」先問一次，按「整平」回到原本的沙灘', asked && t8.sand === init && t8.water === 0, '沙 ' + t8.sand + '（原本 ' + init + '）、水 ' + t8.water);
+
+    const asleep = () => page.waitForFunction(() => __sand.sim.awakeCount(__sand.world) === 0, null, { timeout: 60000 });
+    /* 一條橫過去的線上，相鄰兩柱高低差加起來（耙過會變大） */
+    const rough = (gx, z0, z1) => page.evaluate(([gx, z0, z1]) => {
+      let s = 0, p = null;
+      for (let z = z0; z <= z1; z++) { const h = __sand.sim.surfaceY(__sand.world, gx, z); if (p != null) s += Math.abs(h - p); p = h; }
+      return s;
+    }, [gx, z0, z1]);
+    async function drag(x0, z0, x1, z1) {
+      let p = await screenAt(x0, z0);
+      await page.mouse.move(p.x, p.y); await page.waitForTimeout(120); await page.mouse.down();
+      const n = Math.ceil(Math.hypot(x1 - x0, z1 - z0) / 2);
+      for (let k = 1; k <= n; k++) { p = await screenAt(x0 + (x1 - x0) * k / n, z0 + (z1 - z0) * k / n); await page.mouse.move(p.x, p.y); await page.waitForTimeout(40); }
+      await page.mouse.up();
+    }
+
+    /* ---------- E10 耙子：按住拖過去，橫過去的線變得一高一低；沙量不變（D020） ---------- */
+    console.log('E10 耙子');
+    await page.click('#toolbar .tbtn[data-tool="rake"]');
+    await asleep();
+    const r0 = await rough(62, 44, 76), sr0 = (await totals()).sand;
+    await drag(40, 60, 86, 60);
+    await asleep();
+    const r1 = await rough(62, 44, 76), sr1 = (await totals()).sand;
+    ok('E10', '拖過去：橫過去的線變得一高一低（耙出溝）', r1 > r0 + 5, '高低差總和 ' + r0.toFixed(1) + ' → ' + r1.toFixed(1));
+    ok('E10', '耙的時候沙量不變', sr1 === sr0, '差 ' + (sr1 - sr0));
+
+    /* ---------- E11 篩子：點沙子舀一篩（少掉的量＝篩子裡的量），到別的地方按住搖，灑完總量回到原本、灑開一大片（D020） ---------- */
+    console.log('E11 篩子');
+    await page.click('#toolbar .tbtn[data-tool="sieve"]');
+    const ss0 = (await totals()).sand;
+    await clickAt(40, 40);
+    const sv = await page.evaluate(() => __sand.tools.state.sieve.mass);
+    const ss1 = (await totals()).sand;
+    ok('E11', '點沙子舀一篩：沙少掉的量＝篩子裡的量', sv > 255 * 20 && ss0 - ss1 === sv, '篩子裡 ' + sv + '、少了 ' + (ss0 - ss1));
+    const area = () => page.evaluate(() => { const a = []; for (let z = 34; z <= 54; z++) for (let x = 70; x <= 90; x++) a.push(__sand.sim.surfaceY(__sand.world, x, z)); return a; });
+    const h0s = await area();
+    const sp = await screenAt(80, 44);
+    await page.mouse.move(sp.x, sp.y); await page.waitForTimeout(150);
+    await page.mouse.down();
+    await page.waitForFunction(() => __sand.tools.state.sieve.mass === 0, null, { timeout: 30000 }).catch(() => {});
+    await page.mouse.up();
+    await asleep();
+    const h1s = await area(), ss2 = (await totals()).sand;
+    const raised = h1s.filter((h, k) => h - h0s[k] > 0.15).length;
+    ok('E11', '按住搖：篩子空了、總沙量回到原本', ss2 === ss0 && (await page.evaluate(() => __sand.tools.state.sieve.mass)) === 0, '跟原本差 ' + (ss2 - ss0));
+    ok('E11', '灑開一大片（高起來的柱子 40 柱以上）', raised >= 40, raised + ' 柱');
+
+    /* ---------- E12 水管：按住噴水，地上有水（或沙變濕）；水桶的水不變；再噴一次還有水（用不完）（D020） ---------- */
+    console.log('E12 水管');
+    await page.click('#toolbar .tbtn[data-tool="hose"]');
+    const wetness = () => page.evaluate(() => { const w = __sand.world; let s = 0; for (let i = 0; i < w.N; i++) s += w.A[i] * 2 + w.W[i]; return s; });
+    const bk0 = await page.evaluate(() => __sand.tools.state.water);
+    const hp0 = await screenAt(66, 64);
+    const m0 = await wetness();
+    await page.mouse.move(hp0.x, hp0.y); await page.waitForTimeout(120);
+    await page.mouse.down(); await page.waitForTimeout(1200); await page.mouse.up(); await page.waitForTimeout(200);
+    const m1 = await wetness();
+    await page.mouse.down(); await page.waitForTimeout(1200); await page.mouse.up(); await page.waitForTimeout(200);
+    const m2 = await wetness();
+    const bk1 = await page.evaluate(() => __sand.tools.state.water);
+    ok('E12', '按住噴：地上多了水（或沙變濕）', m1 - m0 > 255 * 20, '水×2＋濕度 +' + (m1 - m0));
+    ok('E12', '再噴一次還有水（用不完）、水桶的水沒少', m2 - m1 > 255 * 20 && bk1 === bk0, '第二次 +' + (m2 - m1) + '、水桶 ' + Math.round(bk0) + ' → ' + Math.round(bk1));
+
+    /* ---------- E13 鏡頭：按住 D 往畫面右邊走、W 往畫面裡面走；Q 往左轉、E 往右轉（D022） ---------- */
+    console.log('E13 鏡頭');
+    const camNow = () => page.evaluate(() => ({ x: __sand.cam.target.x, z: __sand.cam.target.z, th: __sand.cam.goal.theta }));
+    async function holdKey(k, ms) { await page.keyboard.down(k); await page.waitForTimeout(ms); await page.keyboard.up(k); await page.waitForTimeout(100); }
+    const c0 = await camNow();
+    await holdKey('d', 500);
+    const c1 = await camNow();
+    // 畫面右邊＝(cos θ, 0, -sin θ)，往畫面裡面＝(-sin θ, 0, -cos θ)
+    const along = (a, b, ex, ez) => (b.x - a.x) * ex + (b.z - a.z) * ez;
+    const rx = Math.cos(c0.th), rz = -Math.sin(c0.th), ix = -Math.sin(c0.th), iz = -Math.cos(c0.th);
+    ok('E13', '按住 D：往畫面右邊走', along(c0, c1, rx, rz) > 5 && Math.abs(along(c0, c1, ix, iz)) < 1, '右 ' + along(c0, c1, rx, rz).toFixed(1) + '、前後 ' + along(c0, c1, ix, iz).toFixed(1));
+    await holdKey('w', 500);
+    const c2 = await camNow();
+    ok('E13', '按住 W：往畫面裡面走', along(c1, c2, ix, iz) > 5 && Math.abs(along(c1, c2, rx, rz)) < 1, '前 ' + along(c1, c2, ix, iz).toFixed(1) + '、左右 ' + along(c1, c2, rx, rz).toFixed(1));
+    await holdKey('q', 400);
+    const c3 = await camNow();
+    await holdKey('e', 400);
+    const c4 = await camNow();
+    ok('E13', 'Q 往左轉、E 往右轉（跟 ↺、↻ 一樣）', c3.th > c2.th + 0.05 && c4.th < c3.th - 0.05, 'θ ' + c2.th.toFixed(2) + ' → ' + c3.th.toFixed(2) + ' → ' + c4.th.toFixed(2));
+    await page.evaluate(() => __sand.setCam(Math.PI + 0.35, 0.98, 178, 64, 68));   // 放回開場的位置，後面才點得到
+    await page.waitForTimeout(800);
+
+    /* ---------- E14 存檔：存在第 1 格 → 整平 → 拿出來，每一格跟存的時候一樣；重新開頁面還在；已經存過的格子要按兩次才蓋掉（D021） ---------- */
+    console.log('E14 存檔');
+    await page.click('#toolbar .tbtn[data-tool="shovel"]');
+    await clickAt(60, 50);                                   // 挖一鏟（鏟子裡有沙，也要存）
+    await asleep();
+    const finger = () => page.evaluate(() => {
+      const w = __sand.world; let h = 2166136261;
+      for (const a of [w.D, w.W, w.F, w.S, w.A]) for (let i = 0; i < a.length; i++) h = Math.imul(h ^ a[i], 16777619);
+      return (h >>> 0) + '/' + __sand.tools.state.load.mass;
+    });
+    const fpSaved = await finger();
+    const openSaves = async () => { await page.click('#btnSave'); await page.waitForSelector('.slot[data-slot="1"]'); };
+    await openSaves();
+    const empty1 = await page.evaluate(() => !document.querySelector('.slot[data-slot="1"] img'));
+    await page.click('.slot[data-slot="1"] .sv');
+    await page.waitForSelector('.slot[data-slot="1"] img', { timeout: 20000 });
+    ok('E14', '空的第 1 格按「存在這裡」：存好、有縮圖', empty1 && (await page.evaluate(() => (localStorage.getItem('sand-beach.save.1') || '').length)) > 1000);
+    await page.click('#savesClose');
+    await page.click('#btnReset'); await page.click('#cfYes'); await page.waitForTimeout(200);
+    const fpReset = await finger();
+    const loadSlot1 = async () => {
+      await openSaves();
+      await page.click('.slot[data-slot="1"] .ld');
+      await page.waitForFunction(() => !document.getElementById('saves').classList.contains('show'), null, { timeout: 20000 });
+      await page.waitForTimeout(200);
+    };
+    await loadSlot1();
+    const fpLoaded = await finger();
+    ok('E14', '整平之後按「拿出來玩」：沙、濕度、壓實、支撐、水、鏟子裡的沙都跟存的時候一樣', fpReset !== fpSaved && fpLoaded === fpSaved, '存 ' + fpSaved + '、整平 ' + fpReset + '、拿出來 ' + fpLoaded);
+    await page.reload();
+    await page.waitForFunction(() => window.__sand && window.__sand.ready, null, { timeout: 60000 });
+    await page.click('#start');
+    await loadSlot1();
+    const fpReload = await finger();
+    ok('E14', '重新開頁面之後存檔還在，拿出來一樣', fpReload === fpSaved, fpReload);
+    await openSaves();
+    const time0 = await page.evaluate(() => JSON.parse(localStorage.getItem('sand-beach.save.1')).time);
+    await page.click('.slot[data-slot="1"] .sv');
+    await page.waitForTimeout(300);
+    const once = await page.evaluate(() => ({ time: JSON.parse(localStorage.getItem('sand-beach.save.1')).time, warn: document.querySelector('.slot[data-slot="1"] .sv').classList.contains('warn') }));
+    await page.click('.slot[data-slot="1"] .sv');
+    await page.waitForFunction(t => JSON.parse(localStorage.getItem('sand-beach.save.1')).time !== t, time0, { timeout: 20000 }).catch(() => {});
+    const time2 = await page.evaluate(() => JSON.parse(localStorage.getItem('sand-beach.save.1')).time);
+    ok('E14', '已經存過的格子：按一次先問、再按一次才蓋掉', once.time === time0 && once.warn && time2 !== time0);
+    await page.click('#savesClose');
 
     ok('E9', '整輪沒有丟例外、沒有 console error', errors.length === 0, errors.slice(0, 3).join(' | '));
   } finally {

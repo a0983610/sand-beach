@@ -242,6 +242,85 @@ for (const id of Object.keys(sim.MOLDS)) {
   ok('M12', '往海裡的射線打到海', s && s.kind === 'sea', s ? s.kind : '沒打到');
 }
 
+/* M13 耙子（D020）：齒下是溝、齒中間是埂，沙量不變；同一個地方再耙不會更深；濕沙靜下來溝還在；沙堡不會被耙到 */
+{
+  const w = flatWorld(230, 120);
+  const t0 = sim.totals(w).sand;
+  const G = sim.RAKE.gap;
+  sim.rake(w, 18, 32, 46, 32, 8);                          // 沿 x 拖，中間那根齒走 z = 32
+  const groove = sim.surfaceY(w, 32, 32), ridge = sim.surfaceY(w, 32, Math.round(32 + G / 2));
+  ok('M13', '齒下是溝、齒中間是埂（高低差 1 格以上）', ridge - groove > 1, '溝 ' + groove.toFixed(2) + '、埂 ' + ridge.toFixed(2));
+  ok('M13', '耙的時候沙量不變', sim.totals(w).sand === t0);
+  sim.rake(w, 46, 32, 18, 32, 8);
+  const groove2 = sim.surfaceY(w, 32, 32);
+  ok('M13', '同一個地方反方向再耙一次，溝不會更深', groove2 >= groove - 0.05, groove.toFixed(2) + ' → ' + groove2.toFixed(2));
+  const n = settle(w, 3000);
+  const keep = sim.surfaceY(w, 32, Math.round(32 + G / 2)) - sim.surfaceY(w, 32, 32);
+  ok('M13', '濕沙：靜下來之後溝還在（高低差 1 格以上）', keep > 1, keep.toFixed(2) + ' 格（' + n + ' 步）');
+
+  const v = flatWorld(120, 120);
+  sim.stamp(v, 'tower', 32, 8.5, 32, 0);
+  settle(v, 3000);
+  const tower = ww => boxSum(ww, ww.D, 28, 36, 13, ww.NY - 1, 28, 36);
+  const a0 = tower(v), b0 = sim.totals(v).sand;
+  sim.rake(v, 8, 32, 56, 32, 8);
+  settle(v, 3000);
+  ok('M13', '耙過城堡塔：塔身沒被耙到、沙量不變', tower(v) >= a0 * 0.99 && sim.totals(v).sand === b0, '塔身剩 ' + (100 * tower(v) / a0).toFixed(1) + '%');
+}
+
+/* M14 篩子（D020）：舀起來的沙灑完，總量回到原本；同樣的量，灑的比鏟子倒的散（最高比較低、蓋到的柱子比較多） */
+{
+  const spread = (useSieve) => {
+    const w = flatWorld(60, 60);
+    const t0 = sim.totals(w).sand;
+    const before = []; for (let z = 0; z < 64; z++) for (let x = 0; x < 64; x++) before.push(colH(w, x, z));
+    const r = sim.dig(w, 16, 8.5, 16, 0, -1, 0, 4);
+    if (useSieve) { let left = r.mass; while (left > 0) { const put = sim.sprinkle(w, 40, 40, Math.min(left, 400), r.wet, 5.5); if (!put) break; left -= put; } }
+    else sim.dump(w, 40, 8.5, 40, r.mass, r.wet);
+    settle(w, 3000);
+    let peak = 0, cols = 0, k = 0;
+    for (let z = 0; z < 64; z++) for (let x = 0; x < 64; x++, k++) {
+      if (Math.hypot(x - 40, z - 40) > 14) continue;
+      const d = colH(w, x, z) - before[k]; if (d > peak) peak = d; if (d > 0.15) cols++;
+    }
+    return { mass: r.mass, back: sim.totals(w).sand === t0, peak, cols };
+  };
+  const s = spread(true), d = spread(false);
+  ok('M14', '舀起來的沙全部灑回去，總量回到原本', s.mass > 255 * 30 && s.back, '舀起 ' + s.mass);
+  ok('M14', '灑的比倒的散：最高比較低、高起來的柱子比較多', s.peak < d.peak && s.cols > d.cols,
+     '篩子最高 +' + s.peak.toFixed(2) + '、' + s.cols + ' 柱；鏟子最高 +' + d.peak.toFixed(2) + '、' + d.cols + ' 柱');
+}
+
+/* M15 存檔（D021）：存起來再讀進另一張格子，每一格（沙、濕度、壓實、支撐、水、醒著的區塊）都一模一樣；格式、大小不對就不讀、格子不動 */
+{
+  const w = sim.createWorld();
+  sim.initBeach(w);
+  const r = sim.dig(w, 50, 20.5, 50, 0, -1, 0, 4.3);
+  sim.dump(w, 70, 21, 60, r.mass, r.wet);
+  sim.stamp(w, 'wall', 40, 20.5, 80, 0.5);
+  sim.pour(w, 60, 21, 70, 255 * 30);
+  for (let k = 0; k < 20; k++) sim.step(w);                // 還在流、還在塌（有醒著的區塊）
+  const snap = sim.snapshot(w);
+  const w2 = sim.createWorld();
+  sim.initBeach(w2);
+  w2.dirty.fill(0);
+  const done = sim.restore(w2, snap);
+  const names = ['D', 'W', 'F', 'S', 'A', 'awake'];
+  const diff = names.filter(k => Buffer.compare(Buffer.from(w[k]), Buffer.from(w2[k])) !== 0);
+  ok('M15', '存起來再讀回去，每一格都一樣（含醒著的區塊）', done && diff.length === 0 && sim.awakeCount(w) > 0,
+     done ? (diff.length ? '不一樣：' + diff.join('、') : sim.awakeCount(w) + ' 個區塊醒著，gzip 後 ' + Math.round(require('zlib').gzipSync(snap).length / 1024) + ' KB') : 'restore 回 false');
+  ok('M15', '讀回去之後整片標成要重建網格', w2.dirty.every(v => v === 1) && w2.wdirty.every(v => v === 1));
+  const small = sim.createWorld({ nx: 64, ny: 32, nz: 64 });
+  sim.initBeach(small);
+  const keepD = small.D.slice();
+  const bad = snap.slice(); bad[0] = 0;
+  const w3 = sim.createWorld(); sim.initBeach(w3);
+  const keepD3 = w3.D.slice();
+  ok('M15', '大小不對、開頭不對的存檔不讀，格子不動',
+     !sim.restore(small, snap) && Buffer.compare(Buffer.from(small.D), Buffer.from(keepD)) === 0 &&
+     !sim.restore(w3, bad) && Buffer.compare(Buffer.from(w3.D), Buffer.from(keepD3)) === 0);
+}
+
 /* G1 平地的網格：頂點都在沙面（base）上、法線朝上 */
 {
   const w = flatWorld(0, 0);

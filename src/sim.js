@@ -486,6 +486,119 @@ function takeWater(w, px, py, pz, r, want) {
   return got;
 }
 
+/* ---------- 一柱沙的頂端：耙子、篩子用（從上往下找，所以隧道頂也算頂端） ---------- */
+function topY(w, x, z) {
+  for (let y = w.NY - 1; y >= 0; y--) if (w.D[(y * w.NZ + z) * w.NX + x]) return y;
+  return -1;
+}
+/* 沙面高度：壓實的一柱，最上面那格的沙量就是表面在格子裡的位置（跟 colD 反過來算） */
+function surfaceY(w, x, z) {
+  const y = topY(w, x, z);
+  return y < 0 ? -0.5 : y + w.D[(y * w.NZ + z) * w.NX + x] / 255 - 0.5;
+}
+/* 把沙放在一柱的頂上（從最上面那格沒滿的地方往上補），回傳放進去的量 */
+function dropOn(w, x, z, t, wet, firm, box) {
+  x = Math.max(0, Math.min(w.NX - 1, x)); z = Math.max(0, Math.min(w.NZ - 1, z));
+  let y = Math.max(0, topY(w, x, z)), left = t;
+  for (; left > 0 && y < w.NY; y++) {
+    const i = (y * w.NZ + z) * w.NX + x;
+    const room = 255 - w.D[i];
+    if (room <= 0) continue;
+    const m = Math.min(room, left);
+    addSand(w, i, m, wet, firm);
+    left -= m;
+    if (box) grow(box, x, y, z);
+  }
+  return t - left;
+}
+/* 從一柱的頂上拿走沙（從最上面往下拿），回傳 [拿到的量, 濕度×量] */
+function takeTop(w, x, z, t, box) {
+  let got = 0, wet = 0;
+  for (let y = topY(w, x, z); y >= 0 && got < t; y--) {
+    const i = (y * w.NZ + z) * w.NX + x;
+    const m = Math.min(w.D[i], t - got);
+    got += m; wet += w.W[i] * m;
+    w.D[i] -= m;
+    if (!w.D[i]) { w.W[i] = 0; w.F[i] = 0; w.S[i] = 0; }
+    if (box) grow(box, x, y, z);
+  }
+  return [got, wet];
+}
+const newBox = () => [1e9, 1e9, 1e9, -1e9, -1e9, -1e9];
+function grow(b, x, y, z) {
+  if (x < b[0]) b[0] = x; if (y < b[1]) b[1] = y; if (z < b[2]) b[2] = z;
+  if (x > b[3]) b[3] = x; if (y > b[4]) b[4] = y; if (z > b[5]) b[5] = z;
+}
+const touchGrown = (w, b) => { if (b[3] >= b[0]) touchBox(w, b[0], b[1], b[2], b[3], b[4], b[5]); };
+
+/* 耙子（見 開發筆記 D020）：一排耙齒從 a 拖到 b。每走一小步，把橫跨耙子的一條窄帶整理成「齒下是溝、齒跟齒中間是埂」的波浪：
+   比波浪高的柱子把沙分給比波浪低的柱子（沙量不變）。波浪以那條窄帶的平均沙面為準，同一個地方來回耙不會越挖越深；
+   跟點的地方高低差太多的柱子（沙堡、洞）不碰。 */
+const RAKE = { tines: 5, gap: 4.4, amp: 1.0 };   // 齒距拉寬一點：乾沙最陡 34 度，波浪太密會塌平（見 D020）
+function rake(w, ax, az, bx, bz, hy) {
+  const dx = bx - ax, dz = bz - az, len = Math.hypot(dx, dz);
+  if (len < 1e-3) return 0;
+  const ux = dx / len, uz = dz / len;           // 拖的方向
+  const n = Math.max(1, Math.ceil(len / 0.7));
+  const box = newBox();
+  let moved = 0;
+  for (let s = 1; s <= n; s++) moved += rakeStrip(w, ax + dx * s / n, az + dz * s / n, ux, uz, hy, box);
+  touchGrown(w, box);
+  return moved;
+}
+function rakeStrip(w, cx, cz, ux, uz, hy, box) {
+  const half = RAKE.tines / 2 * RAKE.gap, reach = half + 1;
+  const cols = [];
+  let sum = 0;
+  for (let z = Math.floor(cz - reach); z <= Math.ceil(cz + reach); z++) for (let x = Math.floor(cx - reach); x <= Math.ceil(cx + reach); x++) {
+    if (x < 0 || z < 0 || x >= w.NX || z >= w.NZ) continue;
+    const ox = x - cx, oz = z - cz;
+    const along = ox * ux + oz * uz, side = oz * ux - ox * uz;   // side：沿著耙齒排的位置
+    if (Math.abs(along) > 0.55 || Math.abs(side) > half) continue;
+    const h = surfaceY(w, x, z);
+    if (Math.abs(h - hy) > 3) continue;
+    cols.push([x, z, side, h]); sum += h;
+  }
+  if (!cols.length) return 0;
+  const mean = sum / cols.length;
+  const give = [], take = [];
+  let G = 0, T = 0;
+  for (const c of cols) {
+    // 齒在 side = (k - 2) × gap：那裡是溝（cos = 1），齒跟齒中間是埂
+    const goal = mean - RAKE.amp * Math.cos(2 * Math.PI * (c[2] / RAKE.gap + (RAKE.tines - 1) / 2));
+    const d = (c[3] - goal) * 255;
+    if (d > 13) { give.push([c[0], c[1], d]); G += d; }
+    else if (d < -13) { take.push([c[0], c[1], -d]); T += -d; }
+  }
+  const m = Math.min(G, T);
+  if (m < 1 || !take.length) return 0;
+  let got = 0, wet = 0;
+  for (const g of give) { const r = takeTop(w, g[0], g[1], Math.round(g[2] * m / G), box); got += r[0]; wet += r[1]; }
+  if (!got) return 0;
+  const wt = Math.round(wet / got);
+  let left = got;
+  for (let k = 0; k < take.length && left > 0; k++) {
+    const t = k === take.length - 1 ? left : Math.min(left, Math.round(take[k][2] * got / T));
+    left -= dropOn(w, take[k][0], take[k][1], t, wt, 50, box);
+  }
+  if (left > 0) dropOn(w, give[0][0], give[0][1], left, wt, 50, box);   // 放不下的放回去（沙量不變）
+  return got;
+}
+
+/* 篩子灑沙（見 D020）：在半徑 r 的圓裡隨機挑柱子，一小份一小份落在頂上，灑出來是鬆的沙 */
+function sprinkle(w, px, pz, mass, wet, r) {
+  let left = Math.round(mass);
+  const box = newBox();
+  while (left > 0) {
+    const a = w.rand() * Math.PI * 2, rr = r * Math.sqrt(w.rand());
+    const got = dropOn(w, Math.round(px + Math.cos(a) * rr), Math.round(pz + Math.sin(a) * rr), Math.min(32, left), wet, 30, box);
+    if (!got) break;                              // 堆到網格頂了
+    left -= got;
+  }
+  touchGrown(w, box);
+  return Math.round(mass) - left;
+}
+
 /* ---------- 塑膠模具：造型用帶號距離（負的在裡面），單位是格，ly 從沙面往上量 ---------- */
 function sdStar(x, z, ro, ri) {
   // 五角星（iq 的寫法）：ro 外徑、ri 內徑
@@ -633,11 +746,36 @@ function totals(w) {
 }
 function awakeCount(w) { let n = 0; for (let i = 0; i < w.awake.length; i++) if (w.awake[i]) n++; return n; }
 
+/* ---------- 存檔（見 D021）：整張格子原封不動轉成一串位元組；壓縮、存哪裡是 main.js 的事 ----------
+   開頭 10 個位元組：'S' 'B'、格式版本、0、NX、NY、NZ（各 2 個位元組）；後面依序是 D、W、F、S、A、醒著的區塊。
+   醒著的區塊也存：存的時候還在流的水、還在塌的沙，讀回來接著動。 */
+const SNAP_VER = 1, SNAP_HEAD = 10;
+const snapArrays = w => [w.D, w.W, w.F, w.S, w.A, w.awake];
+function snapshot(w) {
+  const out = new Uint8Array(SNAP_HEAD + w.N * 5 + w.awake.length);
+  out[0] = 0x53; out[1] = 0x42; out[2] = SNAP_VER;
+  out[4] = w.NX & 255; out[5] = w.NX >> 8; out[6] = w.NY & 255; out[7] = w.NY >> 8; out[8] = w.NZ & 255; out[9] = w.NZ >> 8;
+  let o = SNAP_HEAD;
+  for (const a of snapArrays(w)) { out.set(a, o); o += a.length; }
+  return out;
+}
+/* 讀回來：格式、大小對不上就回 false，格子一格都不動 */
+function restore(w, b) {
+  if (!b || b.length !== SNAP_HEAD + w.N * 5 + w.awake.length) return false;
+  if (b[0] !== 0x53 || b[1] !== 0x42 || b[2] !== SNAP_VER) return false;
+  if ((b[4] | b[5] << 8) !== w.NX || (b[6] | b[7] << 8) !== w.NY || (b[8] | b[9] << 8) !== w.NZ) return false;
+  let o = SNAP_HEAD;
+  for (const a of snapArrays(w)) { a.set(b.subarray(o, o + a.length)); o += a.length; }
+  w.dirty.fill(1); w.wdirty.fill(1);
+  return true;
+}
+
 const api = {
   CH, createWorld, initBeach, step, baseH, colD, wetAt,
-  sampleD, sampleW, sampleA, touchBox,
+  sampleD, sampleW, sampleA, touchBox, surfaceY,
   dig, massNear, dump, press, pour, takeWater, stamp, MOLDS,
-  raycast, totals, awakeCount,
+  rake, RAKE, sprinkle,
+  raycast, totals, awakeCount, snapshot, restore,
 };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 else root.SandSim = api;

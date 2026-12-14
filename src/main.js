@@ -1,11 +1,11 @@
 /* ============================================================
-   main.js — 開場、主迴圈、相機、滑鼠鍵盤、畫面上的按鈕（見 開發筆記 D018、D019）
+   main.js — 開場、主迴圈、相機、滑鼠鍵盤、畫面上的按鈕、存檔（見 開發筆記 D018、D019、D020、D021、D022）
    classic script：three、sim、mesher、look、tools 都已經掛在 window 上
    ============================================================ */
 (function () {
 'use strict';
 
-const VERSION = '0.1.0';         // 版本號只放這裡，每次 commit 都跳（見 開發筆記 D012）
+const VERSION = '0.2.0';         // 版本號只放這裡，每次 commit 都跳（見 開發筆記 D012）
 const SIM_HZ = 90;               // 模擬一秒跑幾步（沙一步最多掉一格）
 const MESH_BUDGET_MS = 7;        // 一幀最多花多久重建網格
 
@@ -88,6 +88,14 @@ function boot() {
   const turn = (d) => { cam.goal.theta += d; };
   const tilt = (d) => { cam.goal.phi = Math.max(0.38, Math.min(1.28, cam.goal.phi + d)); };
   const zoom = (f) => { cam.goal.r = Math.max(70, Math.min(320, cam.goal.r * f)); };
+  /* WASD 移動看的地方（見 D022）：照畫面的方向走（W 往畫面裡面、D 往右），拉得越遠走得越快；最多走到沙灘外 10 格 */
+  const clamp = (v, a) => Math.max(-a, Math.min(a, v));
+  function pan(mx, mz, dt) {
+    const sp = cam.r * 0.4 * dt / Math.hypot(mx, mz);
+    // fwd 是從看的地方指向相機（水平），畫面右邊是 (fwd.z, 0, -fwd.x)
+    cam.target.x = clamp(cam.target.x + (fwd.z * mx + fwd.x * mz) * sp, NX / 2 + 10);
+    cam.target.z = clamp(cam.target.z + (-fwd.x * mx + fwd.z * mz) * sp, NZ / 2 + 10);
+  }
   placeCamera(1);
 
   /* ---------- 滑鼠 ---------- */
@@ -155,13 +163,14 @@ function boot() {
   }
 
   const tools = Tools.create({ scene, world, sim, look, onHint, onAction });
-  const TOOL_LIST = [['shovel', '小鏟子', '1'], ['hand', '小手', '2'], ['bucket', '小水桶', '3'], ['mold', '模具', '4']];
+  const TOOL_LIST = [['shovel', '小鏟子', '1'], ['hand', '小手', '2'], ['bucket', '小水桶', '3'], ['mold', '模具', '4'],
+                     ['rake', '耙子', '5'], ['sieve', '篩子', '6'], ['hose', '水管', '7']];
   const bar = $('toolbar');
   const toolBtn = {};
   for (const [id, name, key] of TOOL_LIST) {
     const b = document.createElement('button');
     b.className = 'tbtn'; b.dataset.tool = id; b.title = name + '（' + key + '）';
-    b.innerHTML = '<img alt=""><span></span>' + (id === 'bucket' ? '<i class="meter"><i></i></i>' : '') + (id === 'shovel' ? '<i class="load"></i>' : '');
+    b.innerHTML = '<img alt=""><span></span>' + (id === 'bucket' ? '<i class="meter"><i></i></i>' : '') + (id === 'shovel' || id === 'sieve' ? '<i class="load"></i>' : '');
     b.querySelector('img').src = tools.icons[id];
     b.querySelector('span').textContent = name;
     b.addEventListener('click', () => pickTool(id));
@@ -205,7 +214,13 @@ function boot() {
     b.addEventListener('pointerup', () => { hold[key] = 0; });
     b.addEventListener('pointercancel', () => { hold[key] = 0; });
   }
+  /* WASD 移動、QE 轉向：按住一直動，所以記著哪些鍵按著（見 D022）。用 e.code 認鍵：注音輸入法開著也認得到 */
+  const keys = {};
+  const MOVE_KEYS = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE'];
+  addEventListener('keyup', e => { keys[e.code] = false; });
+  addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
   addEventListener('keydown', e => {
+    if (MOVE_KEYS.includes(e.code) && !e.ctrlKey && !e.altKey && !e.metaKey) { keys[e.code] = true; return; }
     if (e.repeat && !/Arrow/.test(e.key)) return;
     const t = TOOL_LIST.find(x => x[2] === e.key);
     if (t) pickTool(t[0]);
@@ -216,7 +231,7 @@ function boot() {
     else if (e.key === 'ArrowDown') tilt(0.04);
     else if (e.key === '+' || e.key === '=') zoom(0.9);
     else if (e.key === '-') zoom(1.1);
-    else if (e.key === 'Escape') { $('card').classList.remove('show'); $('confirm').hidden = true; }
+    else if (e.key === 'Escape') { $('card').classList.remove('show'); $('confirm').hidden = true; $('saves').classList.remove('show'); }
   });
 
   /* 整平：先問一次 */
@@ -226,9 +241,90 @@ function boot() {
     $('confirm').hidden = true;
     sim.initBeach(world);
     rebuildAll();
-    tools.state.load.mass = 0; tools.state.water = tools.BUCKET_CAP * 0.6;
+    tools.state.load.mass = 0; tools.state.sieve.mass = 0; tools.state.water = tools.BUCKET_CAP * 0.6;
     toast('沙灘整平了，重新開始吧！', 2.5);
   });
+
+  /* ---------- 存檔（見 D021）：三格，存在瀏覽器的 localStorage ----------
+     格子用 sim.snapshot 轉成位元組（約 3.9 MB）→ gzip（約 100 KB）→ base64；連同縮圖、相機、水桶和鏟子、篩子裡的東西一起存 */
+  const SAVE_KEY = 'sand-beach.save.', SAVE_SLOTS = 3;
+  const savesEl = $('saves'), slotsEl = $('slots');
+  async function gzip(bytes, back) {
+    const s = new Blob([bytes]).stream().pipeThrough(back ? new DecompressionStream('gzip') : new CompressionStream('gzip'));
+    return new Uint8Array(await new Response(s).arrayBuffer());
+  }
+  function toB64(u8) { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); }
+  function fromB64(str) { const s = atob(str), u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; }
+  function readSlot(n) { try { return JSON.parse(localStorage.getItem(SAVE_KEY + n)); } catch (e) { return null; } }
+  /* 縮圖：畫一幀、在同一個 task 裡拷出來（畫面還沒被清掉），裁成 16:10 */
+  function thumb() {
+    renderer.render(scene, camera);
+    const src = renderer.domElement, c = document.createElement('canvas');
+    c.width = 240; c.height = 150;
+    const sw = Math.min(src.width, src.height * 1.6), sh = sw / 1.6;
+    c.getContext('2d').drawImage(src, (src.width - sw) / 2, (src.height - sh) / 2, sw, sh, 0, 0, 240, 150);
+    return c.toDataURL('image/jpeg', 0.82);
+  }
+  let saving = false;
+  async function saveSlot(n) {
+    if (saving) return;
+    saving = true;
+    try {
+      const st = tools.state;
+      // 格子、縮圖、相機都在 await 之前拿（同一瞬間的樣子）
+      const rec = { time: Date.now(), thumb: thumb(),
+        cam: { theta: cam.goal.theta, phi: cam.goal.phi, r: cam.goal.r, tx: cam.target.x, tz: cam.target.z },
+        tools: { water: st.water, load: { mass: st.load.mass, wet: st.load.wet }, sieve: { mass: st.sieve.mass, wet: st.sieve.wet } } };
+      rec.data = toB64(await gzip(sim.snapshot(world)));
+      localStorage.setItem(SAVE_KEY + n, JSON.stringify(rec));
+      toast('存好了！', 2);
+    } catch (e) { toast('存不起來…（瀏覽器不讓存，或是空間滿了）', 4); }
+    saving = false;
+    showSlots();
+  }
+  async function loadSlot(n) {
+    const rec = readSlot(n);
+    if (!rec) return;
+    let ok = false;
+    try { ok = sim.restore(world, await gzip(fromB64(rec.data), true)); } catch (e) { ok = false; }
+    if (!ok) { toast('這個存檔讀不出來…', 3); return; }
+    rebuildAll();
+    const st = tools.state, t = rec.tools, c = rec.cam;
+    tools.setTool(st.tool);                      // 停掉正在播的動畫
+    st.water = t.water;
+    st.load.mass = t.load.mass; st.load.wet = t.load.wet;
+    st.sieve.mass = t.sieve.mass; st.sieve.wet = t.sieve.wet;
+    // 相機直接跳過去（不慢慢轉，不然轉過好幾圈的會一直轉）
+    cam.theta = cam.goal.theta = c.theta; cam.phi = cam.goal.phi = c.phi; cam.r = cam.goal.r = c.r;
+    cam.target.x = c.tx; cam.target.z = c.tz;
+    savesEl.classList.remove('show');
+    toast('拿出來了，繼續玩吧！', 2.5);
+  }
+  const two = v => String(v).padStart(2, '0');
+  function showSlots() {
+    slotsEl.textContent = '';
+    for (let n = 1; n <= SAVE_SLOTS; n++) {
+      const rec = readSlot(n);
+      const el = document.createElement('div');
+      el.className = 'slot'; el.dataset.slot = n;
+      el.innerHTML = '<div class="pic"></div><div class="when"></div><button class="sv">存在這裡</button><button class="ld">拿出來玩</button>';
+      const pic = el.querySelector('.pic'), sv = el.querySelector('.sv'), ld = el.querySelector('.ld');
+      if (rec) { const img = new Image(); img.src = rec.thumb; pic.appendChild(img); }
+      else pic.textContent = '空的';
+      const d = rec && new Date(rec.time);
+      el.querySelector('.when').textContent = rec ? (d.getMonth() + 1) + '/' + d.getDate() + ' ' + two(d.getHours()) + ':' + two(d.getMinutes()) : '第 ' + n + ' 格';
+      ld.disabled = !rec;
+      // 已經存過的格子：先問一次再蓋掉
+      sv.addEventListener('click', () => {
+        if (rec && !sv.classList.contains('warn')) { sv.classList.add('warn'); sv.textContent = '蓋掉舊的？再按一次'; return; }
+        saveSlot(n);
+      });
+      ld.addEventListener('click', () => loadSlot(n));
+      slotsEl.appendChild(el);
+    }
+  }
+  $('btnSave').addEventListener('click', () => { showSlots(); savesEl.classList.add('show'); });
+  $('savesClose').addEventListener('click', () => savesEl.classList.remove('show'));
   /* 說明卡：一開始就打開 */
   const card = $('card');
   card.querySelectorAll('[data-icon]').forEach(img => { img.src = tools.icons[img.dataset.icon]; });
@@ -251,8 +347,10 @@ function boot() {
     requestAnimationFrame(frame);
     const dt = Math.min(0.05, (now - last) / 1000); last = now;
     clock += dt;
-    if (hold.l) turn(1.4 * dt); if (hold.r) turn(-1.4 * dt);
+    if (hold.l || keys.KeyQ) turn(1.4 * dt); if (hold.r || keys.KeyE) turn(-1.4 * dt);
     if (hold.in) zoom(Math.exp(-1.2 * dt)); if (hold.out) zoom(Math.exp(1.2 * dt));
+    const mx = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0), mz = (keys.KeyS ? 1 : 0) - (keys.KeyW ? 1 : 0);
+    if (mx || mz) pan(mx, mz, dt);
     placeCamera(dt);
 
     acc += dt;
@@ -290,13 +388,14 @@ function boot() {
     const m = toolBtn.bucket.querySelector('.meter > i');
     m.style.height = (100 * st.water / tools.BUCKET_CAP).toFixed(0) + '%';
     toolBtn.shovel.classList.toggle('loaded', st.load.mass > 0);
+    toolBtn.sieve.classList.toggle('loaded', st.sieve.mass > 0);
   }
   requestAnimationFrame(frame);
 
   /* ---------- 給測試用的把手（e2e、探針） ---------- */
   const v = new THREE.Vector3();
   window.__sand = {
-    version: VERSION, world, sim, tools, camera, stats, scene, renderer,
+    version: VERSION, world, sim, tools, camera, stats, scene, renderer, cam,
     pickTool, pickMold,
     /* 相機轉到某個角度、看網格的某一點（探針、截圖用） */
     setCam(theta, phi, r, tx, tz) {
