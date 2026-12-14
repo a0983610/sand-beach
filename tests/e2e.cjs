@@ -40,7 +40,7 @@ function ok(id, name, cond, detail) {
    小東西、小螃蟹（不改格子，沒有模擬層的規則可守，只在動到 props.js、crabs.js 時才會壞）。
    E15 匯出也要 15 秒，但照 D023〈後續〉留在快速檔：遊戲多載別種檔時匯出的那份會開不起來，要每次驗。
    被扣掉的那幾條宣告的變數不能給別條讀（跳掉就沒有了）；共用的小工具寫在它們外面。 */
-const FULL_ONLY = ['E10', 'E11', 'E14', 'E17', 'E18', 'E21'];
+const FULL_ONLY = ['E10', 'E11', 'E14', 'E17', 'E18', 'E21', 'E24', 'E25'];
 const TIER = (() => {
   const k = process.argv.indexOf('--tier');
   const v = k > 0 ? process.argv[k + 1] : 'full';
@@ -440,13 +440,14 @@ async function main() {
       });
       await clickAt(hole.x, hole.z);
       const note = await page.evaluate(() => __holes[__holes.length - 1] || null);
+      const crabsAtDig = await page.evaluate(() => __sand.crabs.items.map(c => c.state + '@' + c.x.toFixed(0) + ',' + c.z.toFixed(0)).join(' '));
       const hid = note && note.k >= 0 && await page.waitForFunction(n => { const c = __sand.crabs.items[n.k]; return c.state === 'hide' && Math.hypot(c.x - n.x, c.z - n.z) < 1.5; },
                                                                       note, { timeout: 30000 }).then(() => true, () => false);
       const hider = note && note.k >= 0 && await page.evaluate(n => { const c = __sand.crabs.items[n.k];
         return { d: Math.hypot(c.x - n.x, c.z - n.z), y: c.y, rim: __sand.sim.surfaceY(__sand.world, Math.round(n.x), Math.round(n.z) - 6) }; }, note);
       const trail = await page.evaluate(() => { clearInterval(__trailT); return __trail.join(' → '); });
       ok('E21', '挖了一個洞：離得最近的那隻跑去躲在洞底（比洞邊低）', hid && hider.y < hider.rim - 1,
-         !note ? '挖洞沒有通知螃蟹（鏟子先倒空了：' + emptied + '）' : note.k < 0 ? '45 格內沒有閒著的螃蟹（洞 ' + note.x.toFixed(0) + ',' + note.z.toFixed(0) + '）'
+         !note ? '挖洞沒有通知螃蟹（鏟子先倒空了：' + emptied + '）' : note.k < 0 ? '45 格內沒有閒著的螃蟹（洞 ' + note.x.toFixed(0) + ',' + note.z.toFixed(0) + '；那時 ' + crabsAtDig + '）'
          : '第 ' + note.k + ' 隻、離洞中心 ' + hider.d.toFixed(1) + ' 格、高 ' + hider.y.toFixed(1) + '（洞邊 ' + hider.rim.toFixed(1) + '）' + (hid ? '' : '；狀態 ' + trail));
     }
 
@@ -566,6 +567,127 @@ async function main() {
       } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
       }
+    }
+
+    /* ---------- E22 大鏟子（D035）：按 9 換大鏟子；點一下挖起來的沙比小鏟子多很多（小鏟子一鏟約 150 格）、按鈕亮小圓點；再點一下倒出來，沙量回到原本 ---------- */
+    console.log('E22 大鏟子');
+    await page.keyboard.press('9'); await page.waitForTimeout(150);
+    const bTool = await page.evaluate(() => __sand.tools.state.tool);
+    if (await page.evaluate(() => __sand.tools.state.big.mass > 0)) await clickAt(64, 64);   // 前面的案例留了沙在裡面：先倒掉
+    await asleep();
+    const bs0 = (await totals()).sand;
+    await clickAt(96, 22);
+    const bg = await page.evaluate(() => ({ mass: __sand.tools.state.big.mass, dot: document.querySelector('.tbtn[data-tool="big"]').classList.contains('loaded') }));
+    const bs1 = (await totals()).sand;
+    ok('E22', '按 9 換大鏟子，點一下挖起 350 格以上的沙（小鏟子約 150 格），工具列的按鈕亮小圓點', bTool === 'big' && bg.mass > 255 * 350 && bs0 - bs1 === bg.mass && bg.dot,
+       '挖起 ' + (bg.mass / 255).toFixed(0) + ' 格、沙灘少了 ' + ((bs0 - bs1) / 255).toFixed(0) + ' 格');
+    await clickAt(84, 22);
+    const bs2 = (await totals()).sand;
+    ok('E22', '再點一下倒出來：大鏟子空了、沙量回到原本', bs2 === bs0 && (await page.evaluate(() => __sand.tools.state.big.mass)) === 0, '差 ' + (bs2 - bs0));
+
+    /* ---------- E23 水道鏟（D035）：按 0 換水道鏟，按住拖過去挖出一條溝（中間低下去、兩邊的堤不會疊成高高的沙柱），沙量不變、有刮沙聲 ---------- */
+    console.log('E23 水道鏟');
+    await page.keyboard.press('0'); await page.waitForTimeout(150);
+    await asleep();
+    // z 36 那一排：再靠近玩家的話在畫面最下面，會被工具列擋住（滑鼠點到的是按鈕，不是沙灘）
+    const tr0 = await page.evaluate(() => { const s = __sand.sim, w = __sand.world, a = []; for (let z = 25; z <= 47; z++) a.push(s.surfaceY(w, 64, z)); return { sec: a, sand: s.totals(w).sand, snd: Sound.played['loop:trench'] || 0 }; });
+    await drag(40, 36, 90, 36);
+    await asleep();
+    const tr1 = await page.evaluate(() => { const s = __sand.sim, w = __sand.world, a = []; for (let z = 25; z <= 47; z++) a.push(s.surfaceY(w, 64, z)); return { sec: a, sand: s.totals(w).sand, snd: Sound.played['loop:trench'] || 0, tool: __sand.tools.state.tool }; });
+    const trDepth = tr0.sec[11] - tr1.sec[11], trBank = Math.max(...tr1.sec.map((h, k) => h - tr0.sec[k]));
+    ok('E23', '按 0 換水道鏟，拖過去：溝中間低下去 1.5 格以上、堤最多高出 2.5 格、沙量不變、有刮沙聲',
+       tr1.tool === 'trench' && trDepth > 1.5 && trBank < 2.5 && tr1.sand === tr0.sand && tr1.snd > tr0.snd,
+       '中間低了 ' + trDepth.toFixed(2) + '、堤最多高了 ' + trBank.toFixed(2) + '、沙量差 ' + (tr1.sand - tr0.sand));
+
+    /* ---------- E24 小手抓東西（D034）：指到貝殼按住拖到別處放開，貝殼跟著走、放開掉回沙上、按上一步回到原處；
+       抓小螃蟹：抓著的時候在半空中踢腳，放開掉下來跑掉；放進洞裡會躲起來 ---------- */
+    if (run('E24', '小手抓東西')) {
+      await page.keyboard.press('2'); await page.waitForTimeout(150);
+      const snd0 = await page.evaluate(() => Object.assign({}, Sound.played));
+      const sh0 = await page.evaluate(() => {
+        const s = __sand, w = s.world, x = 104, z = 46, y = s.sim.surfaceY(w, x, z);
+        const p = s.props.add('shell', x, y, z, 0, 1, 0, 0, 0);
+        return { x: p.x, y: p.y, z: p.z, n: s.props.count };
+      });
+      const shAt = await page.evaluate(p => __sand.screenOf(p.x, p.y + 0.6, p.z), sh0);
+      await page.mouse.move(shAt.x, shAt.y); await page.waitForTimeout(250);
+      const hint1 = await page.evaluate(() => document.getElementById('hint').textContent);
+      await page.mouse.down(); await page.waitForTimeout(120);
+      const to = await screenAt(104, 60);
+      for (let k = 1; k <= 8; k++) { await page.mouse.move(shAt.x + (to.x - shAt.x) * k / 8, shAt.y + (to.y - shAt.y) * k / 8); await page.waitForTimeout(50); }
+      await page.waitForTimeout(150);
+      const shH = await page.evaluate(() => { const p = __sand.props.items[__sand.props.items.length - 1]; return { held: !!p.held, up: p.y - __sand.sim.surfaceY(__sand.world, Math.round(p.x), Math.round(p.z)) }; });
+      await page.mouse.up();
+      await page.waitForFunction(() => !__sand.props.items.some(p => p.falling || p.held), null, { timeout: 10000 }).catch(() => {});
+      const sh1 = await page.evaluate(() => { const p = __sand.props.items[__sand.props.items.length - 1]; return { x: p.x, y: p.y, z: p.z, surf: __sand.sim.surfaceY(__sand.world, Math.round(p.x), Math.round(p.z)) }; });
+      ok('E24', '指到貝殼有提示；按住拖：貝殼抓在半空中跟著走，放開掉回沙面上', /抓起來/.test(hint1) && shH.held && shH.up > 2 &&
+         Math.hypot(sh1.x - sh0.x, sh1.z - sh0.z) > 8 && Math.abs(sh1.y - sh1.surf) < 1, '提示「' + hint1 + '」；抓著高出沙面 ' + shH.up.toFixed(1) + '；搬了 ' + Math.hypot(sh1.x - sh0.x, sh1.z - sh0.z).toFixed(1) + ' 格');
+      await page.keyboard.press('Control+z'); await page.waitForTimeout(200);
+      const sh2 = await page.evaluate(() => { const p = __sand.props.items[__sand.props.items.length - 1]; return { x: p.x, z: p.z }; });
+      ok('E24', '按上一步：貝殼回到原處', Math.hypot(sh2.x - sh0.x, sh2.z - sh0.z) < 0.01);
+      // 小螃蟹：讓第一隻停在 (100, 70)（測試的擺設），抓起來拖 12 格放開
+      const crabAt = () => page.evaluate(() => { const c = __sand.crabs.items[0]; return { state: c.state, x: c.x, y: c.y, z: c.z, g: __sand.crabs.heightAt(c.x, c.z), scr: __sand.screenOf(c.x, c.y + 2, c.z) }; });
+      await page.evaluate(() => { const c = __sand.crabs.items[0]; c.x = 100; c.z = 70; c.y = __sand.crabs.heightAt(100, 70); c.state = 'idle'; c.t = 99; c.hole = null; });
+      await page.waitForTimeout(300);
+      let cb = await crabAt();
+      await page.mouse.move(cb.scr.x, cb.scr.y); await page.waitForTimeout(250);
+      await page.mouse.down(); await page.waitForTimeout(120);
+      const to2 = await screenAt(88, 70);
+      for (let k = 1; k <= 8; k++) { await page.mouse.move(cb.scr.x + (to2.x - cb.scr.x) * k / 8, cb.scr.y + (to2.y - cb.scr.y) * k / 8); await page.waitForTimeout(50); }
+      await page.waitForTimeout(150);
+      const cbH = await crabAt();
+      await page.mouse.up();
+      await page.waitForFunction(() => __sand.crabs.items[0].state !== 'drop' && __sand.crabs.items[0].state !== 'held', null, { timeout: 5000 }).catch(() => {});
+      const cbL = await crabAt();
+      ok('E24', '抓小螃蟹：抓著的時候在半空中（高出沙面 3 格以上）、跟著拖過去；放開掉回沙上跑掉', cbH.state === 'held' && cbH.y - cbH.g > 3 && Math.hypot(cbH.x - 100, cbH.z - 70) > 6 &&
+         (cbL.state === 'flee' || cbL.state === 'hide') && Math.abs(cbL.y - cbL.g) < 1.5, '抓著 ' + cbH.state + ' 高出 ' + (cbH.y - cbH.g).toFixed(1) + '、拖了 ' + Math.hypot(cbH.x - 100, cbH.z - 70).toFixed(1) + ' 格；放開後 ' + cbL.state);
+      // 放進洞裡：大鏟子在 (110, 88) 挖個洞，把螃蟹抓過去放開
+      await page.keyboard.press('9'); await page.waitForTimeout(150);
+      if (await page.evaluate(() => __sand.tools.state.big.mass > 0)) await clickAt(64, 64);
+      await clickAt(110, 88);
+      await page.keyboard.press('2'); await page.waitForTimeout(150);
+      await page.evaluate(() => { const c = __sand.crabs.items[0]; c.x = 100; c.z = 80; c.y = __sand.crabs.heightAt(100, 80); c.state = 'idle'; c.t = 99; c.hole = null; });
+      await page.waitForTimeout(300);
+      cb = await crabAt();
+      await page.mouse.move(cb.scr.x, cb.scr.y); await page.waitForTimeout(250);
+      await page.mouse.down(); await page.waitForTimeout(120);
+      // 抓著的東西跟滑鼠指到的沙面差一段（抓的那一刻記下來的，東西才不會一抓就跳過去）：先拖到洞，再看螃蟹實際在哪、照差的距離修正兩次
+      let aim = { x: 110, z: 88 }, at3 = await screenAt(aim.x, aim.z);
+      for (let k = 1; k <= 8; k++) { await page.mouse.move(cb.scr.x + (at3.x - cb.scr.x) * k / 8, cb.scr.y + (at3.y - cb.scr.y) * k / 8); await page.waitForTimeout(50); }
+      for (let it = 0; it < 2; it++) {
+        await page.waitForTimeout(300);
+        const c = await crabAt();
+        aim = { x: aim.x + 110 - c.x, z: aim.z + 88 - c.z };
+        at3 = await screenAt(aim.x, aim.z); await page.mouse.move(at3.x, at3.y);
+      }
+      await page.waitForTimeout(300);
+      const overHole = await crabAt();
+      await page.mouse.up();
+      await page.waitForFunction(() => __sand.crabs.items[0].state !== 'drop' && __sand.crabs.items[0].state !== 'held', null, { timeout: 5000 }).catch(() => {});
+      const cbHole = await crabAt();
+      const snd1 = await page.evaluate(() => Object.assign({}, Sound.played));
+      ok('E24', '把小螃蟹放進挖好的洞：牠躲起來；抓、放、螃蟹吱吱都有聲音', cbHole.state === 'hide' &&
+         (snd1.grab || 0) - (snd0.grab || 0) >= 3 && (snd1.drop || 0) - (snd0.drop || 0) >= 3 && (snd1.crab || 0) - (snd0.crab || 0) >= 2,
+         '放開時在 ' + overHole.x.toFixed(1) + ',' + overHole.z.toFixed(1) + '（' + overHole.state + '）、放開後 ' + cbHole.state + '（' + cbHole.x.toFixed(0) + ',' + cbHole.z.toFixed(0) + '）；抓 ' + ((snd1.grab || 0) - (snd0.grab || 0)) + ' 次、放 ' + ((snd1.drop || 0) - (snd0.drop || 0)) + ' 次、吱吱 ' + ((snd1.crab || 0) - (snd0.crab || 0)) + ' 次');
+    }
+
+    /* ---------- E25 小螃蟹碰到小東西（D034）：走路撞到貝殼會把它推開；小石頭推不動，繞過去（不會穿過去） ---------- */
+    if (run('E25', '小螃蟹推貝殼')) {
+      const res = await page.evaluate(async () => {
+        const s = __sand, w = s.world, h = (x, z) => s.sim.surfaceY(w, x, z);
+        const shell = s.props.add('shell', 40, h(40, 30), 30, 0, 1, 0, 0, 1);
+        const peb = s.props.add('pebble', 40, h(40, 44), 44, 0, 1, 0, 0, 1);
+        const [a, b] = [s.crabs.items[1], s.crabs.items[2]];
+        // 測試的擺設：兩隻螃蟹從左邊橫著走過去，一隻對著貝殼、一隻對著小石頭
+        Object.assign(a, { x: 30, z: 30, y: s.crabs.heightAt(30, 30), state: 'walk', tx: 52, tz: 30, hole: null, pushed: 0 });
+        Object.assign(b, { x: 30, z: 44, y: s.crabs.heightAt(30, 44), state: 'walk', tx: 52, tz: 44, hole: null, pushed: 0 });
+        let minPeb = 99;
+        const t0 = performance.now();
+        await new Promise(r => { const id = setInterval(() => { minPeb = Math.min(minPeb, Math.hypot(b.x - peb.x, b.z - peb.z)); if (performance.now() - t0 > 4000) { clearInterval(id); r(); } }, 30); });
+        return { shellMoved: Math.hypot(shell.x - 40, shell.z - 30), pushed: a.pushed, minPeb, pebMoved: Math.hypot(peb.x - 40, peb.z - 44), shellOnSand: Math.abs(shell.y - h(Math.round(shell.x), Math.round(shell.z))) };
+      });
+      ok('E25', '走路撞到貝殼：把貝殼推開（貝殼還貼在沙面上）', res.pushed > 0 && res.shellMoved > 1 && res.shellOnSand < 1, '推了 ' + res.pushed + ' 次、貝殼移了 ' + res.shellMoved.toFixed(1) + ' 格');
+      ok('E25', '小石頭推不動、螃蟹不會穿過去（身體 2.6＋石頭 1.6 格）', res.pebMoved === 0 && res.minPeb > 3.9, '最近 ' + res.minPeb.toFixed(2) + ' 格');
     }
 
     ok('E9', '整輪沒有丟例外、沒有 console error', errors.length === 0, errors.slice(0, 3).join(' | '));

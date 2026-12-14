@@ -5,7 +5,7 @@
 (function () {
 'use strict';
 
-const VERSION = '0.5.1';     // 版本號只放這裡，每次 commit 都跳（見 開發筆記 D012）
+const VERSION = '0.6.0';     // 版本號只放這裡，每次 commit 都跳（見 開發筆記 D012）
 const SIM_HZ = 90;               // 模擬一秒跑幾步（沙一步最多掉一格）
 const MESH_BUDGET_MS = 7;        // 一幀最多花多久重建網格
 
@@ -129,12 +129,21 @@ function boot() {
     const o = ray.ray.origin, d = ray.ray.direction;
     ptr.dir.copy(d);
     const gx = o.x + NX / 2, gz = o.z + NZ / 2;
+    ptr.org = { x: gx, y: o.y, z: gz };           // 射線起點（網格座標）：水道鏟拖的時候拿來跟水平面求交點（D035）
     ptr.hit = sim.raycast(world, gx, o.y, gz, d.x, d.y, d.z, 900, true);
     ptr.hitW = sim.raycast(world, gx, o.y, gz, d.x, d.y, d.z, 900, false);
     // 小東西工具：指到的是放好的小東西（比沙面近）就是要拿起來（見 D027）
     if (tools.state.tool === 'deco') {
       const pk = props.pick(gx, o.y, gz, d.x, d.y, d.z);
       if (pk && (!ptr.hit || pk.t < ptr.hit.t + 0.5)) ptr.prop = pk.prop;
+    }
+    // 小手：指到小東西、小螃蟹（比沙面近）就可以抓起來（見 D034）；拿著東西的時候不用找
+    ptr.grab = null;
+    if (tools.state.tool === 'hand' && !tools.state.held) {
+      const pk = props.pick(gx, o.y, gz, d.x, d.y, d.z), ck = crabs.pick(gx, o.y, gz, d.x, d.y, d.z, ptr.hit);
+      const near = t => !ptr.hit || t < ptr.hit.t + 0.5;
+      if (ck && near(ck.t) && (!pk || ck.t <= pk.t)) ptr.grab = { kind: 'crab', ref: ck.crab };
+      else if (pk && near(pk.t)) ptr.grab = { kind: 'prop', ref: pk.prop };
     }
   }
 
@@ -156,6 +165,8 @@ function boot() {
     if (kind === 'dig' || kind === 'scoop') { if (r && r.mass > 0) Sound.play(kind, { wet: r.wet > 150 }); }
     if (kind === 'dig' && r && r.mass > 0) crabs.noteHole(r.cx, r.cy, r.cz);   // 小螃蟹跑去躲（D030）
     else if (kind === 'deco') { if (r.ok) Sound.play('deco'); else toast('沙灘上的小東西放滿了（最多 ' + props.MAX + ' 個），拿起幾個再放吧', 3); }
+    else if (kind === 'grab') { Sound.play('grab'); if (r.kind === 'crab') Sound.play('crab'); }   // 小手抓起來（D034）
+    else if (kind === 'drop') Sound.play('drop');
     else Sound.play(kind);
     if (kind !== 'dig' || !r) return;
     if (r.mass === 0) { toast('這裡挖不到沙喔'); return; }
@@ -173,15 +184,16 @@ function boot() {
   }
 
   const props = Props.create({ scene, world, sim });
-  const crabs = Crabs.create({ scene, world, sim });
-  const tools = Tools.create({ scene, world, sim, look, props, onHint, onAction, onBegin: () => remember() });
+  const crabs = Crabs.create({ scene, world, sim, props });       // 小螃蟹會推貝殼、繞過小旗子（D034）
+  const tools = Tools.create({ scene, world, sim, look, props, crabs, onHint, onAction, onBegin: () => remember() });
 
   /* ---------- 上一步（見 D026）：每次要改沙灘之前記一次，Ctrl+Z 或「上一步」退回去 ---------- */
   const hist = sim.createHistory(world);
   const undoBtn = $('btnUndo');
   function extraNow() {
     const st = tools.state;
-    return { water: st.water, load: { mass: st.load.mass, wet: st.load.wet }, sieve: { mass: st.sieve.mass, wet: st.sieve.wet }, props: props.list() };
+    return { water: st.water, load: { mass: st.load.mass, wet: st.load.wet }, sieve: { mass: st.sieve.mass, wet: st.sieve.wet },
+             big: { mass: st.big.mass, wet: st.big.wet }, props: props.list() };
   }
   function remember() { hist.mark(extraNow()); undoBtn.disabled = false; }
   function undo() {
@@ -193,6 +205,7 @@ function boot() {
     st.water = e.water;
     st.load.mass = e.load.mass; st.load.wet = e.load.wet;
     st.sieve.mass = e.sieve.mass; st.sieve.wet = e.sieve.wet;
+    st.big.mass = e.big.mass; st.big.wet = e.big.wet;
     props.setAll(e.props);
     undoBtn.disabled = !hist.count;
     Sound.play('undo');
@@ -208,13 +221,14 @@ function boot() {
   muteBtn.addEventListener('click', () => { Sound.setMuted(!Sound.muted); showMute(); });
   showMute();
   const TOOL_LIST = [['shovel', '小鏟子', '1'], ['hand', '小手', '2'], ['bucket', '小水桶', '3'], ['mold', '模具', '4'],
-                     ['rake', '耙子', '5'], ['sieve', '篩子', '6'], ['hose', '水管', '7'], ['deco', '小東西', '8']];
+                     ['rake', '耙子', '5'], ['sieve', '篩子', '6'], ['hose', '水管', '7'], ['deco', '小東西', '8'],
+                     ['big', '大鏟子', '9'], ['trench', '水道鏟', '0']];                 // D035
   const bar = $('toolbar');
   const toolBtn = {};
   for (const [id, name, key] of TOOL_LIST) {
     const b = document.createElement('button');
     b.className = 'tbtn'; b.dataset.tool = id; b.title = name + '（' + key + '）';
-    b.innerHTML = '<img alt=""><span></span>' + (id === 'bucket' ? '<i class="meter"><i></i></i>' : '') + (id === 'shovel' || id === 'sieve' ? '<i class="load"></i>' : '');
+    b.innerHTML = '<img alt=""><span></span>' + (id === 'bucket' ? '<i class="meter"><i></i></i>' : '') + (id === 'shovel' || id === 'sieve' || id === 'big' ? '<i class="load"></i>' : '');
     b.querySelector('img').src = tools.icons[id];
     b.querySelector('span').textContent = name;
     b.addEventListener('click', () => pickTool(id));
@@ -308,7 +322,7 @@ function boot() {
     rebuildAll();
     props.clear();
     look.setWetUpTo(-1e9);                       // 網格外被浪打濕的沙也回到一開始
-    tools.state.load.mass = 0; tools.state.sieve.mass = 0; tools.state.water = tools.BUCKET_CAP * 0.6;
+    tools.state.load.mass = 0; tools.state.sieve.mass = 0; tools.state.big.mass = 0; tools.state.water = tools.BUCKET_CAP * 0.6;
     toast('沙灘整平了，重新開始吧！', 2.5);
   });
 
@@ -341,7 +355,8 @@ function boot() {
       // 格子、縮圖、相機都在 await 之前拿（同一瞬間的樣子）
       const rec = { time: Date.now(), thumb: thumb(),
         cam: { theta: cam.goal.theta, phi: cam.goal.phi, r: cam.goal.r, tx: cam.target.x, tz: cam.target.z },
-        tools: { water: st.water, load: { mass: st.load.mass, wet: st.load.wet }, sieve: { mass: st.sieve.mass, wet: st.sieve.wet } },
+        tools: { water: st.water, load: { mass: st.load.mass, wet: st.load.wet }, sieve: { mass: st.sieve.mass, wet: st.sieve.wet },
+                 big: { mass: st.big.mass, wet: st.big.wet } },   // 大鏟子（D035）；舊存檔沒有這一欄＝空的
         props: props.list() };                 // 小東西（D027）；舊存檔沒有這一欄＝沒有小東西
       rec.data = toB64(await gzip(sim.snapshot(world)));
       localStorage.setItem(SAVE_KEY + n, JSON.stringify(rec));
@@ -364,6 +379,7 @@ function boot() {
     st.water = t.water;
     st.load.mass = t.load.mass; st.load.wet = t.load.wet;
     st.sieve.mass = t.sieve.mass; st.sieve.wet = t.sieve.wet;
+    st.big.mass = t.big ? t.big.mass : 0; st.big.wet = t.big ? t.big.wet : 0;
     props.setAll(rec.props || []);
     // 相機直接跳過去（不慢慢轉，不然轉過好幾圈的會一直轉）
     cam.theta = cam.goal.theta = c.theta; cam.phi = cam.goal.phi = c.phi; cam.r = cam.goal.r = c.r;
@@ -497,6 +513,7 @@ function boot() {
     m.style.height = (100 * st.water / tools.BUCKET_CAP).toFixed(0) + '%';
     toolBtn.shovel.classList.toggle('loaded', st.load.mass > 0);
     toolBtn.sieve.classList.toggle('loaded', st.sieve.mass > 0);
+    toolBtn.big.classList.toggle('loaded', st.big.mass > 0);
   }
   requestAnimationFrame(frame);
 

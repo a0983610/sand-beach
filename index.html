@@ -61,6 +61,8 @@
   .tbtn .load{position:absolute;right:10px;top:10px;width:16px;height:16px;border-radius:50%;background:#e7c48a;border:2px solid #fff;
     box-shadow:0 1px 2px rgba(90,59,34,.3);transform:scale(0);transition:transform .2s}
   .tbtn.loaded .load{transform:scale(1)}
+  /* 工具有 10 把：窄一點的螢幕把按鈕縮小，才排得下 */
+  @media (max-width:1100px){ .toolbar{gap:7px;padding:8px 10px} .tbtn{width:76px;height:90px} .tbtn img{width:56px;height:56px} .tbtn span{font-size:14px} }
 
   .molds{
     position:fixed;left:50%;bottom:142px;transform:translateX(-50%);display:none;gap:10px;padding:8px 12px;
@@ -185,16 +187,18 @@
     <div>挖沙、倒水、拍一拍，蓋一座自己的沙堡吧</div>
     <div class="rows">
       <div class="row"><img data-icon="shovel" alt=""><div><b>小鏟子</b>點一下挖一鏟，再點一下倒出來</div></div>
-      <div class="row"><img data-icon="hand" alt=""><div><b>小手</b>按住滑過去，把沙拍平、拍實</div></div>
+      <div class="row"><img data-icon="hand" alt=""><div><b>小手</b>把沙拍平、拍實；也能抓起小東西、小螃蟹</div></div>
       <div class="row"><img data-icon="bucket" alt=""><div><b>小水桶</b>按住倒水，點海水裝水</div></div>
       <div class="row"><img data-icon="mold" alt=""><div><b>模具</b>壓出城堡塔、城牆、星星、貝殼</div></div>
       <div class="row"><img data-icon="rake" alt=""><div><b>耙子</b>按住拖過去，耙出一條一條的線</div></div>
       <div class="row"><img data-icon="sieve" alt=""><div><b>篩子</b>舀一篩沙，按住搖一搖灑下來</div></div>
       <div class="row"><img data-icon="hose" alt=""><div><b>水管</b>按住噴水，水用不完</div></div>
       <div class="row"><img data-icon="deco" alt=""><div><b>小東西</b>插小旗子、擺貝殼、海星、小石頭</div></div>
+      <div class="row"><img data-icon="big" alt=""><div><b>大鏟子</b>一鏟挖好多沙，挖大洞更快</div></div>
+      <div class="row"><img data-icon="trench" alt=""><div><b>水道鏟</b>按住拖過去挖水道，再倒水進去</div></div>
     </div>
     <div class="tip">小祕訣：乾乾的沙一挖就塌，<b>濕濕的沙</b>才堆得高、挖得出隧道！<br>按左下角「🌊 叫浪來」看城堡擋不擋得住浪；弄壞了按「上一步」。</div>
-    <div class="keys">W A S D 移動・Q E 轉方向（滑鼠右鍵拖曳也可以）・滾輪拉近拉遠・數字鍵 1～8 換工具・Ctrl+Z 上一步</div>
+    <div class="keys">W A S D 移動・Q E 轉方向（滑鼠右鍵拖曳也可以）・滾輪拉近拉遠・數字鍵 1～9、0 換工具・Ctrl+Z 上一步</div>
     <button id="start">開始玩！</button>
   </div>
 </div>

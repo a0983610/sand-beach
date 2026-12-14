@@ -50,8 +50,14 @@ function makeCrab() {
   return g;
 }
 
+const BODY_R = 2.6;                // 身體多寬（碰到小東西用，格）
+const FALL_G = 90;                 // 放開時往下掉的重力（格／秒²）
+/* 小東西多大、推不推得動（D034）：貝殼、海星推得動；小旗子插在沙裡、小石頭太重，繞過去 */
+const PROP_HIT = { flag: { r: 0.7, push: false }, shell: { r: 2.0, push: true }, star: { r: 2.2, push: true }, pebble: { r: 1.6, push: false } };
+
 function create(ctx) {
   const { scene, world, sim } = ctx;
+  const props = ctx.props || null;
   const NX = world.NX, NZ = world.NZ, LO = 5, HIX = NX - 6, HIZ = NZ - 6;
   const rnd = (a, b) => a + Math.random() * (b - a);
   const clampX = x => Math.max(LO, Math.min(HIX, x)), clampZ = z => Math.max(LO, Math.min(HIZ, z));
@@ -88,7 +94,7 @@ function create(ctx) {
   function noteHole(x, y, z) {
     let best = null, bd = SEE_HOLE;
     for (const c of crabs) {
-      if (c.state === 'hide' || c.state === 'hop' || c.state === 'flee' || c.state === 'toHole' || c.state === 'detour') continue;
+      if (c.state === 'hide' || c.state === 'hop' || c.state === 'flee' || c.state === 'toHole' || c.state === 'detour' || c.state === 'held' || c.state === 'drop') continue;
       const d = Math.hypot(c.x - x, c.z - z);
       if (d < bd) { bd = d; best = c; }
     }
@@ -96,11 +102,80 @@ function create(ctx) {
     return best;
   }
 
+  /* ---------- 小手抓起來（見 開發筆記 D034）----------
+     抓著：腳亂踢、鉗子一直夾；放開：往下掉，落在洞裡就躲起來，落在平地就跑掉 */
+  const ray = new THREE.Raycaster(), vO = new THREE.Vector3(), vD = new THREE.Vector3();
+  /* 滑鼠指到哪一隻：先看射線有沒有打到身體；小螃蟹小、又一直在動，打不到的話看指到的沙面旁邊 3.5 格內有沒有 */
+  function pick(ox, oy, oz, dx, dy, dz, hit) {
+    ray.set(vO.set(ox - NX / 2, oy, oz - NZ / 2), vD.set(dx, dy, dz));
+    let best = null;
+    for (const c of crabs) {
+      if (c.state === 'held' || c.state === 'drop') continue;
+      const h = ray.intersectObject(c.obj, true).find(e => e.object.material.side !== THREE.BackSide);
+      if (h && (!best || h.distance < best.t)) best = { crab: c, t: h.distance };
+    }
+    if (best || !hit) return best;
+    let bd = 3.5;
+    for (const c of crabs) {
+      if (c.state === 'held' || c.state === 'drop' || Math.abs(c.y - c.sink - hit.y) > 4) continue;
+      const d = Math.hypot(c.x - hit.x, c.z - hit.z);
+      if (d < bd) { bd = d; best = { crab: c, t: hit.t }; }
+    }
+    return best;
+  }
+  function grab(c) { c.state = 'held'; c.hole = null; c.hop = null; c.sink = 0; c.vy = 0; }
+  function carry(c, x, y, z) { c.x = clampX(x); c.z = clampZ(z); c.y = y; }
+  function release(c) { c.state = 'drop'; c.vy = 0; }
+  /* 落地：比旁邊低一截（挖的洞、水道）就躲進去，不然往隨便一個方向跑掉 */
+  function land(c) {
+    const g = heightAt(c.x, c.z);
+    let around = 0;
+    for (let k = 0; k < 8; k++) { const a = k / 8 * Math.PI * 2; around += heightAt(clampX(c.x + Math.cos(a) * 5), clampZ(c.z + Math.sin(a) * 5)); }
+    if (around / 8 - g > 1.5) { c.state = 'hide'; c.t = rnd(4, 7); c.hole = null; return 'hide'; }
+    const a = rnd(0, Math.PI * 2);
+    goTo(c, 'flee', c.x + Math.cos(a) * 18, c.z + Math.sin(a) * 18);
+    return 'flee';
+  }
+
+  /* 走路碰到小東西（D034）：貝殼、海星被推開；小旗子、小石頭推不動，當成擋路（回傳 true） */
+  function bump(c, nx, nz, ux, uz) {
+    if (!props) return false;
+    for (const p of props.items) {
+      if (p.held || p.falling || Math.abs(p.y - c.y) > 3) continue;
+      const hit = PROP_HIT[p.kind] || PROP_HIT.pebble;
+      const dx = p.x - nx, dz = p.z - nz, d = Math.hypot(dx, dz), need = BODY_R + hit.r;
+      if (d >= need || d >= Math.hypot(p.x - c.x, p.z - c.z)) continue;   // 沒碰到，或是往外走（小東西被放在身上時才走得開）
+      if (!hit.push) return true;
+      // 往「離開螃蟹」＋「往螃蟹走的方向」推，推到剛好不碰到
+      let px = dx / (d || 1) + ux * 0.6, pz = dz / (d || 1) + uz * 0.6;
+      const pl = Math.hypot(px, pz) || 1;
+      if (!props.nudge(p, px / pl * (need - d + 0.1), pz / pl * (need - d + 0.1))) return true;
+      c.pushed = (c.pushed || 0) + 1;                 // 推了幾次（測試看）
+    }
+    return false;
+  }
+
   function update(dt, info) {
     info = info || {};
     const waveUp = info.level != null && info.level > world.seaY + 0.8;
     for (const c of crabs) {
       c.t -= dt;
+      if (c.state === 'held' || c.state === 'drop') {
+        if (c.state === 'drop') {
+          c.vy -= FALL_G * dt; c.y += c.vy * dt;
+          const g = heightAt(c.x, c.z);
+          if (c.y <= g) { c.y = g; c.vy = 0; land(c); }
+        }
+        // 抓著、掉下來：腳亂踢、鉗子一直夾、身體轉來轉去
+        c.phase += dt * 30;
+        const ud = c.obj.userData;
+        for (const l of ud.legs) l.hip.rotation.x = Math.sin(c.phase + l.k * 1.7 + (l.s > 0 ? 1 : 0)) * 0.8;
+        for (const cl of ud.claws) cl.arm.rotation.x = Math.sin(c.phase * 0.7 + (cl.s > 0 ? 1.5 : 0)) * 0.45 - 0.2;
+        ud.body.position.y = 0;
+        c.obj.position.set(c.x - NX / 2, c.y, c.z - NZ / 2);
+        c.obj.rotation.y = c.yaw + Math.sin(c.phase * 0.15) * 0.4;
+        continue;
+      }
       // 浪來了：往岸上跑（躲在洞裡的也跳出來跑）
       if (waveUp && c.state !== 'flee' && c.state !== 'hop' && c.z > 60) {
         if (c.state === 'hide') { popOut(c); }
@@ -145,8 +220,10 @@ function create(ctx) {
           const sp = (c.state === 'flee' ? RUN : WALK) * dt, s = Math.min(sp, d);
           const nx = clampX(c.x + ux * s), nz = clampZ(c.z + uz * s);
           const nh = heightAt(nx, nz);
-          if (nh - c.y > CLIMB) {
-            // 太高爬不上去：要去躲洞的先往旁邊繞 6～10 格再試（最多繞 4 次），其他的換個方向走
+          const blocked = nh - c.y > CLIMB, bumped = !blocked && bump(c, nx, nz, ux, uz);
+          if (bumped && c.state === 'toHole' && d < BODY_R + 2.5) { c.state = 'hide'; c.t = rnd(4, 7); }   // 洞裡有小東西（掉進去的旗子）擋著：到洞邊就躲（D034）
+          else if (blocked || bumped) {
+            // 太高爬不上去、被推不動的小東西擋住：要去躲洞的先往旁邊繞 6～10 格再試（最多繞 4 次），其他的換個方向走
             if (c.hole && c.hole.tries < 4) {
               c.hole.tries++;
               const side = Math.random() < 0.5 ? 1 : -1, r = rnd(6, 10);
@@ -171,7 +248,7 @@ function create(ctx) {
     }
   }
 
-  return { update, noteHole, heightAt, get items() { return crabs; } };
+  return { update, noteHole, heightAt, pick, grab, carry, release, get items() { return crabs; } };
 }
 
 window.Crabs = { create };

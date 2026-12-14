@@ -446,6 +446,74 @@ for (const id of Object.keys(sim.MOLDS)) {
   ok('M17', '對照：沒有浪時在城堡旁邊倒 1200 格的水，城堡一點都不少（平常的水不沖沙）', boxSum(w2, w2.D, 30, 50, 0, w2.NY - 1, 102, 122) === t2a && w2.surged === 0);
 }
 
+/* M18 水窪會慢慢滲乾（D033）：內陸乾沙挖兩鏟的洞倒 80 格水。3 秒還看得到水窪；之後穿過濕透的沙往下滲，一分半鐘內滲到剩一成以下、洞底下面的沙變濕。
+   改之前：洞底那層一濕透水窪就不動了，10 秒後 28.7%、之後 2 分鐘一格都沒變（區塊也睡了） */
+{
+  const w = sim.createWorld();
+  sim.initBeach(w);
+  const X = 64, Z = 40;
+  const hole = () => sim.dig(w, X, sim.surfaceY(w, X, Z), Z, 0, -1, 0, 4.3);
+  hole(); for (let k = 0; k < 30; k++) sim.step(w);
+  hole(); for (let k = 0; k < 60; k++) sim.step(w);
+  const water = () => boxSum(w, w.A, X - 14, X + 14, 0, w.NY - 1, Z - 14, Z + 14);
+  let poured = 0;
+  for (let k = 0; k < 40 && poured < 255 * 80; k++) { poured += sim.pour(w, X, sim.surfaceY(w, X, Z) + 1, Z, Math.min(255 * 4, 255 * 80 - poured)); sim.step(w); sim.step(w); }
+  const bottom = Math.floor(sim.surfaceY(w, X, Z));
+  const W0 = boxSum(w, w.W, X - 3, X + 3, bottom - 3, bottom - 1, Z - 3, Z + 3);
+  for (let k = 0; k < 270; k++) sim.step(w);
+  const at3 = water();
+  for (let k = 0; k < 90 * 87; k++) sim.step(w);
+  const at90 = water(), W1 = boxSum(w, w.W, X - 3, X + 3, bottom - 3, bottom - 1, Z - 3, Z + 3);
+  ok('M18', '倒完 3 秒還看得到水窪（兩成以上）、一分半鐘後滲到剩一成以下', at3 > poured * 0.2 && at90 < poured * 0.1,
+     '3 秒 ' + (100 * at3 / poured).toFixed(1) + '%、90 秒 ' + (100 * at90 / poured).toFixed(1) + '%（滲進地下水 ' + (w.seeped / 255).toFixed(1) + ' 格）');
+  ok('M18', '水往下滲：洞底下面 1～3 格的沙變濕', W1 > W0 + 255 * 10, '濕度總和 ' + W0 + ' → ' + W1);
+  let n = 0; while (n < 6000 && sim.awakeCount(w)) { sim.step(w); n++; }
+  ok('M18', '滲完會睡著（不會一直醒著空轉）', sim.awakeCount(w) === 0, (90 * 90 + n) + ' 步後還有 ' + sim.awakeCount(w) + ' 個區塊醒著');
+}
+
+/* M19 網格邊上的沙會滑出去（D033）：靠左邊倒 400 格乾沙，塌完邊上那柱跟網格外的地形差不到 1.2 格（安息角 0.67 格＋誤差），
+   滑出去的量＋網格裡的量＝原本的量。改之前外面當成一面牆：邊上那柱比外面高 5.6 格 */
+{
+  const w = sim.createWorld();
+  sim.initBeach(w);
+  for (let i = 0; i < w.N; i++) if (w.D[i]) w.W[i] = 0;
+  const t0 = sim.totals(w).sand;
+  sim.dump(w, 2, sim.surfaceY(w, 2, 50) + 1, 50, 255 * 400, 0);
+  const n = settle(w, 6000);
+  let worst = 0;
+  for (let z = 30; z <= 70; z++) worst = Math.max(worst, sim.surfaceY(w, 0, z) - sim.baseH(w, -1, z));
+  ok('M19', '邊上的沙堆往外塌：邊上那柱比網格外的沙灘高不到 1.2 格', worst < 1.2 && w.spilled > 0, '最多高 ' + worst.toFixed(2) + '、滑出去 ' + (w.spilled / 255).toFixed(0) + ' 格（' + n + ' 步）');
+  ok('M19', '網格裡的沙＋滑出去的沙＝原本的沙＋倒的沙', sim.totals(w).sand + w.spilled === t0 + 255 * 400);
+}
+
+/* M20 水道鏟（D035）＋水往低處流（D033）：內陸拖一條 70 格長的水道，中間低下去、堤不會疊成高高的沙柱、沙量不變；
+   從一頭噴 20 秒的水，水面沿著水道拉平、流到 38 格外。改之前（只比水量、一次流四分之一）同樣的水只流到 x70 0.8 格深 */
+{
+  const w = sim.createWorld();
+  sim.initBeach(w);
+  const s0 = sim.totals(w).sand, Z = 40;
+  const base = []; for (let z = Z - 12; z <= Z + 12; z++) base.push(sim.surfaceY(w, 64, z));
+  let px = 30, ph = sim.surfaceY(w, 30, Z);
+  for (let x = 31.5; x <= 98; x += 1.5) { const h = sim.surfaceY(w, Math.round(x), Z); sim.trench(w, px, Z, x, Z, ph, h); px = x; ph = h; sim.step(w); }
+  settle(w, 4000);
+  const sec = []; for (let z = Z - 12; z <= Z + 12; z++) sec.push(sim.surfaceY(w, 64, z));
+  const depth = base[12] - sec[12], bank = Math.max(...sec.map((h, k) => h - base[k]));
+  let spike = 0;
+  for (let z = Z - 12; z <= Z + 12; z++) for (let x = 30; x <= 98; x++) {
+    const h = sim.surfaceY(w, x, z), nb = (sim.surfaceY(w, x + 1, z) + sim.surfaceY(w, x - 1, z) + sim.surfaceY(w, x, z + 1) + sim.surfaceY(w, x, z - 1)) / 4;
+    spike = Math.max(spike, h - nb);
+  }
+  ok('M20', '水道：中間低下去 1.5 格以上、堤最多高 2.5 格、沒有細高的沙柱（比旁邊四柱平均高不到 2 格）、沙量不變',
+     depth > 1.5 && bank < 2.5 && spike < 2 && sim.totals(w).sand === s0, '深 ' + depth.toFixed(2) + '、堤 ' + bank.toFixed(2) + '、沙柱 ' + spike.toFixed(2));
+  // 水管：一秒 110 格，分三個點（照遊戲裡的噴法，位置固定）
+  for (let k = 0; k < 90 * 20; k++) {
+    for (const d of [-1.2, 0, 1.2]) sim.pour(w, 32 + d, sim.surfaceY(w, 32, Z), Z + d * 0.5, 255 * 110 / 90 / 3);
+    sim.step(w);
+  }
+  const col = x => { let s = 0; for (let y = 0; y < w.NY; y++) s += w.A[idx(w, x, y, Z)]; return s / 255; };
+  ok('M20', '從一頭噴 20 秒：水沿著水道流到 38 格外（x70 有 1.2 格深以上的水）', col(70) > 1.2, 'x40 ' + col(40).toFixed(2) + '、x50 ' + col(50).toFixed(2) + '、x60 ' + col(60).toFixed(2) + '、x70 ' + col(70).toFixed(2) + '、x80 ' + col(80).toFixed(2));
+}
+
 /* G1 平地的網格：頂點都在沙面（base）上、法線朝上 */
 {
   const w = flatWorld(0, 0);

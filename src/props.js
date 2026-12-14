@@ -141,11 +141,40 @@ function create(ctx) {
     return null;
   }
 
+  /* ---------- 小手抓起來（見 開發筆記 D034）：抓著的時候不管底下有沒有沙，跟著手走；放開就往下掉 ---------- */
+  function grab(p) { p.held = true; p.falling = false; p.vy = 0; }
+  function carry(p, x, y, z) {
+    p.x = Math.max(0, Math.min(NX - 1, x)); p.z = Math.max(0, Math.min(NZ - 1, z)); p.y = y;
+    p.nx = 0; p.ny = 1; p.nz = 0;
+    place(p);
+    p.obj.rotation.z += Math.sin(clock * 9 + p.phase) * 0.12;      // 拎著晃一晃
+  }
+  function release(p) { p.held = false; p.falling = true; p.vy = 0; }
+  /* 被小螃蟹推（D034）：往旁邊挪一點、貼回那裡的沙面、轉一點角度；前面太高（爬不上去）就推不動，回傳 false */
+  function surfaceAt(x, z) {
+    const x0 = Math.floor(x), z0 = Math.floor(z), fx = x - x0, fz = z - z0;
+    const h = (a, b) => sim.surfaceY(world, Math.max(0, Math.min(NX - 1, a)), Math.max(0, Math.min(NZ - 1, b)));
+    return (h(x0, z0) * (1 - fx) + h(x0 + 1, z0) * fx) * (1 - fz) + (h(x0, z0 + 1) * (1 - fx) + h(x0 + 1, z0 + 1) * fx) * fz;
+  }
+  function nudge(p, dx, dz) {
+    const x = Math.max(1, Math.min(NX - 2, p.x + dx)), z = Math.max(1, Math.min(NZ - 2, p.z + dz));
+    const h = surfaceAt(x, z);
+    if (h > p.y + 1.2) return false;
+    p.x = x; p.z = z; p.y = h + 0.05;
+    const nn = normalAt(p.x, p.y, p.z);
+    p.nx = nn[0]; p.ny = nn[1]; p.nz = nn[2];
+    p.yaw += (Math.random() - 0.5) * 0.25;
+    place(p);
+    return true;
+  }
+
   function update(dt) {
     clock += dt;
     for (const p of items) {
       const k = KINDS[p.kind];
-      if (!p.falling) {
+      if (p.held) {
+        // 抓著的：位置由 carry 給
+      } else if (!p.falling) {
         // 底下沒沙了（被挖走、塌掉、浪沖掉）就往下掉
         if (sim.sandAt(world, p.x, p.y - 0.7, p.z) < 128 && sim.sandAt(world, p.x, p.y + 0.3, p.z) < 128) { p.falling = true; p.vy = 0; }
       } else {
@@ -166,7 +195,7 @@ function create(ctx) {
   }
 
   return {
-    KINDS, MAX, makeModel, add, remove, clear, list, setAll, pick, update,
+    KINDS, MAX, makeModel, add, remove, clear, list, setAll, pick, update, grab, carry, release, nudge,
     get count() { return items.length; },
     get items() { return items; },
   };

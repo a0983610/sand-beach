@@ -48,6 +48,9 @@ function createWorld(opt) {
     tick: 0,
     wave: null,                               // 正在打上來的浪（見 D029）
     surged: 0, washed: 0,
+    seeped: 0,                                // 滲進地下水的水（D033）
+    _slow: 0,                                 // 這個區塊有水等著往下滲（step 用，D033）
+    spilled: 0,                               // 從網格邊上滑出去的沙（D033）
   };
 }
 
@@ -236,7 +239,10 @@ function sandCell(w, i, x, y, z) {
     for (let k = 0; k < 8; k++) {
       const d = DIR8[(r0 + k) & 7];
       const nx = x + d[0], nz = z + d[1];
-      if (nx < 0 || nz < 0 || nx >= NX || nz >= NZ) continue;
+      if (nx < 0 || nz < 0 || nx >= NX || nz >= NZ) {
+        if (spillOut(w, i, x, y, z, nx, nz, R * ((d[0] && d[1]) ? 1.414 : 1))) { changed = true; break; }
+        continue;
+      }
       const side = i + d[0] + d[1] * NX;
       if (D[side] >= 128) continue;
       const diag = side - L;
@@ -255,6 +261,22 @@ function sandCell(w, i, x, y, z) {
     }
   }
   return changed;
+}
+
+/* 網格邊上的沙往外滑（見 開發筆記 D033）：網格外的沙灘照地形公式算（不模擬），比外面高出安息角就滑出去、不見了（掉到玩的範圍外）。
+   原本外面當成一面牆：靠邊倒一堆乾沙，邊上那柱比外面的沙灘高 5.6 格，畫出來是一面直直的沙牆 */
+function spillOut(w, i, x, y, z, nx, nz, lim) {
+  const h = baseH(w, nx, nz), side = colD(h, y);
+  if (side >= 128) return false;
+  const diff = (w.D[i] + 255 - colD(h, y - 1) - side) / 255;
+  if (diff <= lim) return false;
+  const t = Math.floor(Math.min(w.D[i], (diff - lim) * 127));
+  if (t < 2) return false;
+  w.D[i] -= t; w.spilled += t;
+  if (!w.D[i]) { w.W[i] = 0; w.F[i] = 0; w.S[i] = 0; }
+  markCell(w, x, y, z);
+  if (w.A[i]) markCell(w, x, y, z, true);
+  return true;
 }
 
 function waterCell(w, i, x, y, z) {
@@ -287,6 +309,10 @@ function waterCell(w, i, x, y, z) {
         const t = Math.min(A[i], 2, Math.ceil((255 - W[b]) / 2));
         A[i] -= t; W[b] = Math.min(255, W[b] + t * 2);
         markCell(w, x, y - 1, z); markCell(w, x, y, z, true); changed = true;
+      } else if (D[b] >= 128 && !(w.springs && y < w.seaY)) {
+        // 等著滲、滲了一點：這個區塊別睡（滲得比睡著的 12 步慢，睡了水窪就凍住），但不叫醒旁邊（滲水不會讓旁邊的東西動）
+        if (w.tick % SEEP.every === 0) { if (seep(w, i, x, y, z)) w._slow = 1; }
+        else if (w.springs) w._slow = 1;
       }
     }
     if (D[i] > 0 && W[i] < 255 && A[i]) {
@@ -304,22 +330,53 @@ function waterCell(w, i, x, y, z) {
     if (!A[i]) return changed;
   }
   if (w.wave && A[i] >= SURGE.minWater && surge(w, i, x, y, z)) changed = true;
-  /* 往旁邊攤：跟隔壁同一層比，差超過 3 才流，一次流差的四分之一 */
+  /* 往旁邊攤：跟隔壁同一層比水面（沙墊在格子底下，水面＝沙＋水），差超過 3 才流，一次流差的一半（兩格剛好拉平）。
+     原本只比水量、一次流四分之一：緩坡上水不往低的那邊流、水道裡的水面拉不平，噴水的那頭漫出堤外（見 開發筆記 D033）。
+     浪來的時候照舊只比水量：浪打牆（surge）的強度是照那樣調的，改比水面城堡塔幾乎打不動、加大 k 又會把沙灘本身沖低（D033） */
   const r0 = (w.rand() * 4) | 0;
-  for (let k = 0; k < 4; k++) {
+  for (let k = 0; k < 4 && A[i]; k++) {
     const d = DIR4[(r0 + k) & 3], nx = x + d[0], nz = z + d[1];
     if (nx < 0 || nz < 0 || nx >= NX || nz >= NZ) continue;
     const n = i + d[0] + d[1] * NX;
     const room = 255 - D[n] - A[n];
     if (room <= 0) continue;
-    const diff = A[i] - A[n];
+    const diff = w.wave ? A[i] - A[n] : D[i] + A[i] - D[n] - A[n];
     if (diff <= 3) continue;
-    const t = Math.min(room, Math.max(1, diff >> 2));
+    const t = Math.min(room, A[i], Math.max(1, diff >> (w.wave ? 2 : 1)));
     A[n] += t; A[i] -= t;
     markCell(w, x, y, z, true); markCell(w, nx, y, nz, true);
     changed = true;
   }
   return changed;
+}
+
+/* 往下滲（見 開發筆記 D033）：水窪底下的沙濕透了，水就穿過濕透的沙，往下找第一格還沒濕透的沙把它弄濕；
+   底下是空的（隧道）就滴下去；穿到海平面（地下水位）以下就流進地下水。
+   原本只吸緊貼著的那一層：那層一濕透水窪就永遠不動（探針：10 秒後剩 28.7%，之後 2 分鐘一格都沒變），底下的乾沙也一直是乾的。
+   滲得慢（every 步一份，一柱一秒約 3.8 份）：一格深的水道吸飽之後一分多鐘才滲乾，小朋友才玩得到水（真的沙子也要幾十秒到幾分鐘）。
+   有地下水的世界（遊戲裡）一路往下一定找得到地方去，所以等著滲的區塊不睡（waterCell 設 w._slow） */
+const SEEP = { every: 24, depth: 48 };
+function seep(w, i, x, y, z) {
+  const D = w.D, W = w.W, A = w.A, L = w.L;
+  for (let yy = y - 1, j = i - L; yy >= 0 && yy >= y - SEEP.depth; yy--, j -= L) {
+    if (w.springs && yy < w.seaY) {                       // 到地下水了
+      A[i]--; w.seeped++;
+      markCell(w, x, y, z, true);
+      return true;
+    }
+    if (D[j] >= 128) {
+      if (W[j] === 255) continue;                         // 濕透的沙：水穿過去
+      A[i]--; W[j] = Math.min(255, W[j] + 2);
+      markCell(w, x, y, z, true); markCell(w, x, yy, z);
+      return true;
+    }
+    if (255 - D[j] - A[j] <= 0) return false;            // 底下是滿滿的水：滲不下去
+    A[i]--; A[j]++;                                       // 底下是空的：滴下去
+    markCell(w, x, y, z, true); markCell(w, x, yy, z, true);
+    w.awake[((yy >> 4) * w.CZ + (z >> 4)) * w.CX + (x >> 4)] = AWAKE_STEPS;
+    return true;
+  }
+  return false;
 }
 
 /* ---------- 海浪（見 開發筆記 D029）----------
@@ -550,8 +607,9 @@ function step(w) {
     const ci = (cy * CZ + cz) * CX + cx;
     if (!awake[ci]) continue;
     active++;
+    w._slow = 0;
     if (stepChunk(w, cx, cy, cz)) wakeAround(w, cx, cy, cz);
-    else awake[ci]--;
+    else if (!w._slow) awake[ci]--;             // 有水等著往下滲（D033）：醒著等，不叫醒旁邊
   }
   return active;
 }
@@ -775,6 +833,67 @@ function rakeStrip(w, cx, cz, ux, uz, hy, box) {
   }
   if (left > 0) dropOn(w, give[0][0], give[0][1], left, wt, 50, box);   // 放不下的放回去（沙量不變）
   return got;
+}
+
+/* 水道鏟（見 開發筆記 D035）：按住從 a 拖到 b，挖出一條 U 形的溝，挖起來的沙堆在兩邊當堤（沙量不變），水倒進去會沿著溝流。
+   溝底＝拖的時候滑鼠指到的沙面（ha→hb，指的是前面還沒挖的地方）往下 depth 格，所以溝底跟著地形走。
+   同一條再拖一次，堤滿了放不下的沙會放回溝裡，所以加深不多（要更深用鏟子）。
+   比指到的地方高出 TALL 格的柱子（沙堡、城牆）不挖，拖過去不會把城堡削掉 */
+/* 堤最多比溝邊的沙面（hy）高 bankH 格，放不下就往外一柱一柱放（最遠到溝邊外 bank 格）：
+   原本一份一份疊在溝邊幾柱的頂上，靠海的濕沙黏、疊多高都站得住，拖兩次就冒出一根根細高的沙柱（截圖，D035） */
+const TRENCH = { half: 2.6, depth: 3.0, bank: 8, bankH: 1.6, tall: 4 };
+function trench(w, ax, az, bx, bz, ha, hb) {
+  const dx = bx - ax, dz = bz - az, len = Math.hypot(dx, dz);
+  if (len < 1e-3) return 0;
+  const ux = dx / len, uz = dz / len;
+  const n = Math.max(1, Math.ceil(len / 0.7));
+  const box = newBox();
+  let moved = 0;
+  for (let s = 1; s <= n; s++) moved += trenchStrip(w, ax + dx * s / n, az + dz * s / n, ux, uz, ha + (hb - ha) * s / n, box);
+  touchGrown(w, box);
+  return moved;
+}
+function trenchStrip(w, cx, cz, ux, uz, hy, box) {
+  const half = TRENCH.half, outer = half + TRENCH.bank, reach = Math.ceil(outer + 1);
+  const dig = [], banks = [[], []];
+  let low = Infinity;
+  for (let z = Math.floor(cz - reach); z <= Math.ceil(cz + reach); z++) for (let x = Math.floor(cx - reach); x <= Math.ceil(cx + reach); x++) {
+    if (x < 0 || z < 0 || x >= w.NX || z >= w.NZ) continue;
+    const ox = x - cx, oz = z - cz, along = Math.abs(ox * ux + oz * uz);
+    if (along > 3) continue;
+    const side = oz * ux - ox * uz, a = Math.abs(side);
+    // 堤的上限照「兩邊沙面最低的地方」算（前後 3 排，前面還沒堆到），不照溝底：同一條再拖一次（指到的是溝底）挖起來的沙才放得下，堤變寬不變高。
+    // 只看這一段那一兩排的話，前一段剛把這排的堤墊高，基準跟著爬，拖兩次堤會比旁邊高 3 格（探針）
+    if (a > half && a <= outer) { const s = surfaceY(w, x, z); if (s >= hy - 1 && s < low) low = s; }
+    if (along > 0.55) continue;
+    if (a <= half) dig.push([x, z, side]);
+    else if (a <= outer) banks[side > 0 ? 1 : 0].push([x, z, a]);
+  }
+  banks[0].sort((p, q) => p[2] - q[2]); banks[1].sort((p, q) => p[2] - q[2]);   // 離溝近的先放
+  const cap = Math.max(hy, low === Infinity ? hy : low) + TRENCH.bankH;
+  let moved = 0;
+  for (const [x, z, side] of dig) {
+    const h = surfaceY(w, x, z);
+    if (h > hy + TRENCH.tall) continue;
+    const goal = hy - TRENCH.depth * (1 - 0.45 * (side / half) * (side / half));
+    const t = Math.round((h - goal) * 255);
+    if (t < 8) continue;
+    const [got, wsum] = takeTop(w, x, z, t, box);
+    if (!got) continue;
+    const wet = Math.round(wsum / got);
+    let left = got;
+    for (const bk of side > 0 ? [banks[1], banks[0]] : [banks[0], banks[1]]) {   // 這邊放滿了（或是網格邊上）放另一邊
+      for (let k = 0; k < bk.length && left > 0; k++) {
+        const s = surfaceY(w, bk[k][0], bk[k][1]);
+        if (s < hy - 1) continue;                              // 旁邊已經挖好的水道、洞不去填它（兩條水道交叉才不會互相填掉）
+        const room = Math.round((cap - s) * 255);
+        if (room > 0) left -= dropOn(w, bk[k][0], bk[k][1], Math.min(left, room), wet, 50, box);
+      }
+    }
+    if (left > 0) dropOn(w, x, z, left, wet, 50, box);       // 都放不下就放回去（沙量不變）
+    moved += got - left;
+  }
+  return moved;
 }
 
 /* 篩子灑沙（見 D020）：在半徑 r 的圓裡隨機挑柱子，一小份一小份落在頂上，灑出來是鬆的沙 */
@@ -1042,7 +1161,7 @@ const api = {
   CH, createWorld, initBeach, step, baseH, colD, wetAt,
   sampleD, sampleW, sampleA, touchBox, surfaceY,
   dig, massNear, dump, press, pour, takeWater, stamp, MOLDS,
-  rake, RAKE, sprinkle,
+  rake, RAKE, sprinkle, trench, TRENCH,
   raycast, totals, awakeCount, snapshot, restore, createHistory,
   startWave, waveLevel, WAVE,
   sandAt: (w, x, y, z) => tri(w, x, y, z, sampleD),     // 任一點的沙量（內插，128 以上算在沙裡面；小東西判斷撐不撐得住用）

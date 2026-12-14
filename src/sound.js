@@ -85,6 +85,17 @@ const VOICES = {
   },
   // 拿起小東西：啵（往下）
   pick(ac, d, t) { tone(ac, d, t, { f0: 900, f1: 320, slide: 0.09, gain: 0.35, attack: 0.004, decay: 0.12 }); },
+  // 小手抓起來：啵（往上）（D034）
+  grab(ac, d, t) { tone(ac, d, t, { f0: 320, f1: 880, slide: 0.08, gain: 0.32, attack: 0.004, decay: 0.12 }); },
+  // 放下去：輕輕的咚
+  drop(ac, d, t) {
+    tone(ac, d, t, { f0: 420, f1: 180, slide: 0.08, gain: 0.3, attack: 0.004, decay: 0.12 });
+    burst(ac, d, t, { type: 'lowpass', f0: 900, q: 0.4, gain: 0.15, attack: 0.004, decay: 0.08 });
+  },
+  // 小螃蟹被抓：吱吱吱（三聲很高很短的）
+  crab(ac, d, t) {
+    for (let k = 0; k < 3; k++) tone(ac, d, t + k * 0.08, { wave: 'square', f0: 2100 + k * 250, f1: 1500, slide: 0.05, gain: 0.07, attack: 0.003, decay: 0.05 });
+  },
   // 上一步：咻（倒著）
   undo(ac, d, t) {
     tone(ac, d, t, { wave: 'triangle', f0: 1100, f1: 330, slide: 0.22, gain: 0.25, attack: 0.01, decay: 0.24 });
@@ -110,6 +121,7 @@ const LOOPS = {
   water: { f: 1100, q: 0.7, gain: 0.32, lfo: 3.5, depth: 500 },     // 嘩啦啦（濾波器一直晃，像水在冒泡）
   rake:  { f: 2600, q: 1.2, gain: 0.22, lfo: 11, depth: 900 },      // 刷刷刷
   sift:  { f: 5200, q: 0.6, gain: 0.16, lfo: 8, depth: 1500 },      // 細細的沙沙
+  trench: { f: 1300, q: 0.8, gain: 0.3, lfo: 6, depth: 500 },       // 水道鏟：低一點、厚一點的刮沙聲（D035）
 };
 
 let ac = null, master = null, broken = false;
