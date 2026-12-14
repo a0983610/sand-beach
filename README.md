@@ -1,10 +1,15 @@
-# 沙灘玩沙 v0.2.1
+# 沙灘玩沙 v0.2.2
 
 給小朋友在電腦裡玩沙的小遊戲：在海灘上挖沙、倒水、拍一拍、用模具壓出城堡，濕濕的沙還挖得出隧道；也可以耙出一條一條的線、用篩子灑沙、拿水管噴水，玩好了存起來下次再玩。
 
 ## 怎麼開
 
 雙擊 `index.html`，用 Chrome 或 Edge 開就能玩。不用裝東西、不用連網。
+
+### 拿去別台電腦玩
+
+雙擊 `tools\export-game.cmd`（要有 Node.js），會產出 `dist\沙灘玩沙-v版本號\`：只有玩需要的 7 支檔（約 870 KB）。
+整個資料夾複製過去，雙擊裡面的 `index.html` 就能玩。再匯一次同一版會清掉重來。存檔不會跟著過去（存在原本那台電腦的瀏覽器裡）。
 
 ## 工具
 
@@ -50,10 +55,11 @@ src/main.js           開場、主迴圈、相機、滑鼠鍵盤、按鈕、存�
 tests/sim.test.cjs    模擬層測試（node）
 tests/e2e.cjs         e2e 測試（Playwright 開 headless Chromium）
 tools/build-three.cjs 換 three 版本時重轉 lib/three.min.js
+tools/export-game.cmd 雙擊把能玩的檔匯出到 dist\（實際工作在 tools/export-game.cjs）
 ```
 
 ## 開發
 
-- 測試：`node tests/sim.test.cjs`（約 3 秒）、`node tests/e2e.cjs --tier commit`（快速，約 35 秒）、`node tests/e2e.cjs`（完整，約 1 分半）；細節見 `e2e測試.md`。
+- 測試：`node tests/sim.test.cjs`（約 3 秒）、`node tests/e2e.cjs --tier commit`（快速，約 45 秒）、`node tests/e2e.cjs`（完整，約 1 分 45 秒）；細節見 `e2e測試.md`。
 - 每個決定為什麼這樣做：`開發筆記.md`；開發規矩：`CLAUDE.md`。
 - 網址後面加 `?debug` 會在左上角顯示 fps、模擬和做網格各花多久。

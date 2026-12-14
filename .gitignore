@@ -1,3 +1,5 @@
 # three.js 完整原始碼（575 MB）：只有重轉 lib/three.min.js、查範例時才用，見 開發筆記 D004、D010。
 # lib/three.min.js 有進 git，clone 下來不用它也能玩、能跑測試。
 three.js-master/
+# tools/export-game.cmd 匯出來的資料夾（要給別人玩的那一份），見 開發筆記 D024。
+dist/

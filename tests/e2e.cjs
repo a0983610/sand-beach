@@ -353,6 +353,46 @@ async function main() {
       await page.click('#savesClose');
     }
 
+    /* ---------- E15 匯出：tools/export-game.cjs 匯到系統暫存區，只有 index.html 和它載的檔；
+       另開一頁用 file:// 開匯出來的 index.html 開得起來、沒有錯誤；再匯一次會清掉重來；
+       匯進原始碼、目標資料夾有別的東西、--out 沒給路徑都不匯（別人的檔不動）（D024） ---------- */
+    if (run('E15', '匯出')) {
+      const { spawnSync } = require('child_process');
+      const os = require('os');
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sand-beach-export-'));
+      try {
+        const exportTo = (...args) => spawnSync(process.execPath, [path.join(ROOT, 'tools', 'export-game.cjs'), ...args], { encoding: 'utf8' });
+        const out = path.join(tmp, 'game');
+        const r = exportTo('--out', out);
+        const want = ['index.html', ...[...fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8').matchAll(/<script\s+src="([^"]+)"/g)].map(m => m[1])].sort();
+        const listAll = d => fs.readdirSync(d, { recursive: true }).filter(f => fs.statSync(path.join(d, f)).isFile()).map(f => f.replace(/\\/g, '/')).sort();
+        const got = r.status === 0 ? listAll(out) : [];
+        ok('E15', '匯出成功，裡面只有 index.html 和它載的 ' + (want.length - 1) + ' 支', r.status === 0 && JSON.stringify(got) === JSON.stringify(want),
+           r.status === 0 ? got.join('、') : 'exit ' + r.status + ' ' + r.stdout);
+        const p2 = await browser.newPage({ viewport: { width: 800, height: 600 }, locale: 'zh-TW' });
+        const err2 = [];
+        p2.on('pageerror', e => err2.push(e.message));
+        p2.on('console', m => { if (m.type() === 'error') err2.push('console: ' + m.text()); });
+        await p2.goto('file:///' + path.join(out, 'index.html').replace(/\\/g, '/'));
+        await p2.waitForFunction(() => window.__sand && window.__sand.ready, null, { timeout: 60000 });
+        const v2 = await p2.evaluate(() => ({ ver: __sand.version, tools: document.querySelectorAll('#toolbar .tbtn').length }));
+        await p2.close();
+        ok('E15', '用 file:// 開匯出來的 index.html：開得起來、版本一樣、工具列齊、沒有錯誤',
+           v2.ver === wantVer && v2.tools === wantTools && err2.length === 0, 'v' + v2.ver + '、工具 ' + v2.tools + ' 把' + (err2.length ? '、' + err2[0] : ''));
+        fs.writeFileSync(path.join(out, 'old-file.txt'), '上一次匯出留下的');
+        const again = exportTo('--out', out);
+        ok('E15', '再匯一次：上一次匯出的整個清掉重來（舊檔不會留著）', again.status === 0 && !fs.existsSync(path.join(out, 'old-file.txt')));
+        const other = path.join(tmp, 'other');
+        fs.mkdirSync(other); fs.writeFileSync(path.join(other, 'mine.txt'), '別人的檔');
+        const r3 = exportTo('--out', other), r4 = exportTo('--out', path.join(ROOT, 'src')), r5 = exportTo('--out');
+        ok('E15', '目標有別的東西、匯進原始碼、--out 沒給路徑：都不匯，別人的檔還在',
+           r3.status === 1 && fs.readdirSync(other).join() === 'mine.txt' && r4.status === 1 && r5.status === 1,
+           'exit ' + [r3.status, r4.status, r5.status].join('／'));
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+
     ok('E9', '整輪沒有丟例外、沒有 console error', errors.length === 0, errors.slice(0, 3).join(' | '));
   } finally {
     await browser.close();   // 不關會留下 chrome-headless-shell
