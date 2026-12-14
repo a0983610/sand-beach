@@ -5,7 +5,7 @@
 (function () {
 'use strict';
 
-const VERSION = '0.5.0';      // 版本號只放這裡，每次 commit 都跳（見 開發筆記 D012）
+const VERSION = '0.5.1';     // 版本號只放這裡，每次 commit 都跳（見 開發筆記 D012）
 const SIM_HZ = 90;               // 模擬一秒跑幾步（沙一步最多掉一格）
 const MESH_BUDGET_MS = 7;        // 一幀最多花多久重建網格
 
@@ -473,6 +473,7 @@ function boot() {
     props.update(dt);
     const seaLv = sim.waveLevel(world);
     look.setSeaLevel(seaLv);
+    look.setSeaMask(!!world.wave, seaLv);                     // 浪水跟網格外的海用同一支 shader 畫（D032）
     if (seaLv > look.wetUpTo + 0.1) look.setWetUpTo(seaLv);   // 網格外的沙也照浪打到的高度變濕（D029）
     if (waveBtn.disabled && !world.wave) waveBtn.disabled = false;
     crabs.update(dt, { level: seaLv, threat: ptr.down && ptr.hit && ptr.hit.inGrid ? ptr.hit : null });

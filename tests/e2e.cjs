@@ -465,15 +465,20 @@ async function main() {
     const wv2 = await page.evaluate(() => {
       const s = __sand, w = s.world; let near = 0;
       for (let y = 0; y < w.NY; y++) for (let z = w.NZ - 25; z < w.NZ; z++) for (let x = 0; x < w.NX; x++) near += w.A[(y * w.NZ + z) * w.NX + x];
-      return { lv: s.sim.waveLevel(w), sea: s.look.seaLevel, seaY: w.seaY, near: near / 255, crabs: s.crabs.items.map(c => c.state) };
+      // 遮罩（D032）：最靠海 5 排、水到海面高的柱子交給海的 shader 畫
+      const m = s.look.maskData; let edge = 0;
+      for (let z = w.NZ - 5; z < w.NZ; z++) for (let x = 0; x < w.NX; x++) if (m[z * w.NX + x] === 255) edge++;
+      return { lv: s.sim.waveLevel(w), sea: s.look.seaLevel, seaY: w.seaY, near: near / 255, crabs: s.crabs.items.map(c => c.state), edge: edge / (5 * w.NX) };
     });
     ok('E20', '浪最高的時候：海面漲 4 格以上、畫面的海跟著漲、網格靠海 25 排有水', wv2.lv > wv2.seaY + 4 && Math.abs(wv2.sea - wv2.lv) < 0.5 && wv2.near > 500,
        '海面 ' + wv2.lv.toFixed(1) + '（畫的 ' + wv2.sea.toFixed(1) + '）、靠海的水 ' + wv2.near.toFixed(0) + ' 格');
+    ok('E20', '浪水跟網格外的海用同一支 shader 畫：最靠海 5 排九成以上交給海（網格邊上不會畫出一塊方的水）', wv2.edge > 0.9, (wv2.edge * 100).toFixed(0) + '%');
     ok('E20', '螃蟹往岸上跑（或已經在岸上）', wv2.crabs.every(st => st === 'flee' || st === 'hop') || (await page.evaluate(() => __sand.crabs.items.every(c => c.state === 'flee' || c.state === 'hop' || c.z <= 60))), wv2.crabs.join('、'));
     await page.evaluate(() => { const s = __sand; while (s.world.wave) s.sim.step(s.world); });
     await page.waitForTimeout(400);
-    const wv3 = await page.evaluate(() => ({ dis: document.getElementById('btnWave').disabled, wet: __sand.look.wetUpTo, seaY: __sand.world.seaY, sea: __sand.look.seaLevel }));
-    ok('E20', '浪過了：按鈕又能按、海面退回去、網格外的沙也打濕到浪最高的地方', !wv3.dis && Math.abs(wv3.sea - wv3.seaY) < 0.01 && wv3.wet > wv3.seaY + 4, '濕到 ' + wv3.wet.toFixed(1));
+    const wv3 = await page.evaluate(() => ({ dis: document.getElementById('btnWave').disabled, wet: __sand.look.wetUpTo, seaY: __sand.world.seaY, sea: __sand.look.seaLevel,
+                                             mask: __sand.look.maskData.reduce((s, v) => s + v, 0) }));
+    ok('E20', '浪過了：按鈕又能按、海面退回去、遮罩清空、網格外的沙也打濕到浪最高的地方', !wv3.dis && Math.abs(wv3.sea - wv3.seaY) < 0.01 && wv3.mask === 0 && wv3.wet > wv3.seaY + 4, '濕到 ' + wv3.wet.toFixed(1));
     await page.keyboard.press('Control+z'); await page.waitForTimeout(200);
     ok('E20', '按上一步：回到浪來之前', (await finger()) === fpW0);
 

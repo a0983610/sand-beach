@@ -47,7 +47,7 @@ function createWorld(opt) {
     rand: mulberry32(opt.seed != null ? opt.seed : 1),
     tick: 0,
     wave: null,                               // 正在打上來的浪（見 D029）
-    surged: 0,
+    surged: 0, washed: 0,
   };
 }
 
@@ -343,12 +343,16 @@ function waveLevel(w) {
 function startWave(w, amp) {
   w.wave = { t: 0, amp: amp, total: WAVE.rise + WAVE.hold + WAVE.fall + WAVE.tail };
   w.surged = 0;                               // 這一波打下來多少沙（測試、探針看）
+  w.washed = 0;                               // 其中撒出網格、被海帶走的（沙量少掉的就是這些）
   w._spillT = -99;
 }
-/* 一格灌到水面 lv 要多少水（格子 y 佔 y-0.5～y+0.5） */
+/* 一格灌到水面 lv 要多少水（格子 y 佔 y-0.5～y+0.5；沙壓在格子底下，水從沙面往上算）。
+   原本從格子底部算，水退到沙面時表面那格的沙上還會留一層水（最多半格），畫出來一窪一窪的（D032） */
 function waterWant(w, i, y, lv) {
   const f = lv - (y - 0.5), room = 255 - w.D[i];
-  return f >= 1 ? room : f > 0 ? Math.min(room, Math.round(f * 255)) : 0;
+  if (f >= 1) return room;
+  const t = Math.round(f * 255) - w.D[i];
+  return t <= 0 ? 0 : Math.min(room, t);
 }
 function waveTick(w) {
   const v = w.wave;
@@ -363,7 +367,11 @@ function waveTick(w) {
    沙灘的斜坡上＝那柱自己的沙面（水都流得下去）；坑、護城河＝坑邊最低的地方（低於它的水流不出去） */
 function spillHeights(w) {
   const { NX, NZ } = w, n = NX * NZ;
-  if (!w._spill) w._spill = { h: new Float32Array(n), s: new Float32Array(n), done: new Uint8Array(n), heap: new Int32Array(n * 4), key: new Float32Array(n * 4) };
+  if (!w._spill) {
+    w._spill = { h: new Float32Array(n), s: new Float32Array(n), b: new Float32Array(n), keep: new Uint8Array(n), done: new Uint8Array(n),
+                 heap: new Int32Array(n * 4), key: new Float32Array(n * 4), q: new Int32Array(n) };
+    for (let z = 0; z < NZ; z++) for (let x = 0; x < NX; x++) w._spill.b[z * NX + x] = baseH(w, x, z);
+  }
   const sp = w._spill, h = sp.h, done = sp.done, heap = sp.heap, key = sp.key;
   for (let z = 0; z < NZ; z++) for (let x = 0; x < NX; x++) sp.s[z * NX + x] = surfaceY(w, x, z);
   done.fill(0);
@@ -393,16 +401,38 @@ function spillHeights(w) {
       push(m, h[m]);
     }
   }
+  /* 哪些坑留水：溢出高度一樣、連在一起、沙面在溢出高度以下的柱子算同一個坑，整個坑一起決定
+     （一柱一柱決定的話，坑邊淺的那幾柱一直被抽水，坑中間的水流過去補，整個坑會漏光，D032）。
+     坑裡有一柱「深 PUDDLE 以上、而且比原本的地形低 DUG 以上」（小朋友挖的）就整個留；沙灘本身起伏的凹槽不留 */
+  const keep = sp.keep, q = sp.q, s = sp.s, b = sp.b;
+  keep.fill(0); done.fill(0);
+  for (let c0 = 0; c0 < n; c0++) {
+    if (done[c0] || h[c0] - s[c0] <= 0.02) continue;
+    let head = 0, tail = 0, any = false;
+    done[c0] = 1; q[tail++] = c0;
+    while (head < tail) {
+      const c = q[head++], z = (c / NX) | 0, x = c - z * NX;
+      if (h[c] - s[c] >= PUDDLE && s[c] < b[c] - DUG) any = true;
+      for (let k = 0; k < 4; k++) {
+        const nx = x + DIR4[k][0], nz = z + DIR4[k][1];
+        if (nx < 0 || nz < 0 || nx >= NX || nz >= NZ) continue;
+        const m = nz * NX + nx;
+        if (done[m] || h[m] - s[m] <= 0.02 || h[m] !== h[c0]) continue;
+        done[m] = 1; q[tail++] = m;
+      }
+    }
+    if (any) for (let k = 0; k < tail; k++) keep[q[k]] = 1;
+  }
 }
 /* 退：每一柱高過「溢出高度」和現在的水面的水，每次退三成，流回海裡。
-   坑、護城河裡低於坑邊的水留著（之後照 D017 慢慢滲掉）；但不到 0.6 格深的小窪（沙灘本身高高低低積的）也退掉，
-   不然退完整片沙灘留著一條一條的水（2026-12-14 截圖） */
-const PUDDLE = 0.6;
+   挖出來的坑、護城河（spillHeights 算的 keep）低於坑邊的水留著，之後照 D017 慢慢滲掉；
+   其他的都退掉——沙灘本身高高低低的凹槽積的水留著的話，退完會留一條一條的水，而且停在網格邊上切齊（截圖，見 D029、D032） */
+const PUDDLE = 0.6, DUG = 0.3;
 function ebb(w, lv) {
-  const { NX, NZ, NY, A, L } = w, sh = w._spill.h, ss = w._spill.s;
+  const { NX, NZ, NY, A, L } = w, sh = w._spill.h, ss = w._spill.s, keep = w._spill.keep;
   for (let z = 0; z < NZ; z++) for (let x = 0; x < NX; x++) {
     const c = z * NX + x;
-    const out = Math.max(sh[c] - ss[c] >= PUDDLE ? sh[c] : ss[c], lv);
+    const out = Math.max(keep[c] ? sh[c] : ss[c], lv);
     for (let y = Math.max(0, Math.floor(out - 0.5)); y < NY; y++) {
       const i = (y * NZ + z) * NX + x;
       if (!A[i]) continue;
@@ -449,7 +479,7 @@ function flood(w, lv, maxD) {
   }
 }
 /* 浪打牆：打下來的沙被浪帶走，往海那邊撒開，落在離牆 4～14 格的地方
-   （落在牆腳、或都落在同一圈的話會堆成一道堤把牆護住，浪就打不動了；沙量不變） */
+   （落在牆腳、或都落在同一圈的話會堆成一道堤把牆護住，浪就打不動了）。落在網格裡的沙量不變，撒出網格的被海帶走（w.washed） */
 function surge(w, i, x, y, z) {
   const D = w.D, W = w.W, NX = w.NX, NZ = w.NZ, L = w.L;
   if (y + 1 >= w.NY) return false;
@@ -469,7 +499,10 @@ function surge(w, i, x, y, z) {
     // 往「離開牆」加上「往海」的方向，隨機偏一點
     let ux = -d[0] + (w.rand() - 0.5) * 1.6, uz = -d[1] + 1.2 + (w.rand() - 0.5) * 1.6;
     const ul = Math.hypot(ux, uz) || 1, r = 4 + w.rand() * 10;
-    const put = dropOn(w, Math.round(x + ux / ul * r), Math.round(z + uz / ul * r), t, 255, 40, box);
+    const tx = Math.round(x + ux / ul * r), tz = Math.round(z + uz / ul * r);
+    // 撒到網格外的被海帶走（夾回網格邊上的話，會在最靠海那一排堆出一道沙丘擋住下一道浪，D032）
+    if (tx < 0 || tz < 0 || tx >= NX || tz >= NZ) { w.washed += t; continue; }
+    const put = dropOn(w, tx, tz, t, 255, 40, box);
     if (put < t) addSand(w, n, t - put, 255, 40);              // 放不下（堆到頂了）就放回去
   }
   if (box) touchGrown(w, box);

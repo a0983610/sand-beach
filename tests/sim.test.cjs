@@ -416,16 +416,25 @@ for (const id of Object.keys(sim.MOLDS)) {
   const end = sim.totals(w);
   // 沙灘本身不會被沖低（打下來的沙會落在旁邊，所以只看有沒有變低）
   let moved = 0; for (const [x, z, h] of keep) moved = Math.max(moved, h - sY(x, z));
+  // 看得到的水：沙面那一格（最上面有沙的那格）和它上面；埋在沙裡的不算
+  let left = 0; for (const [x, z] of keep) { const t = Math.max(0, Math.floor(sY(x, z) + 0.5)); for (let y = t; y < w.NY; y++) left += w.A[idx(w, x, y, z)]; }
+  // 撒出網格外的沙被海帶走：最靠海那一排不會被堆高（D032）
+  let edgeUp = 0; for (let x = 0; x < w.NX; x++) edgeUp = Math.max(edgeUp, sY(x, w.NZ - 1) - sim.baseH(w, x, w.NZ - 1));
   const tower1 = foot(40, 112, 7), wall1 = foot(88, 114, 6), openEnd = water(openHole[0], openHole[1], 3);
   ok('M17', '浪：海面漲到 seaY＋6、照時間退掉（' + steps + ' 步）', Math.abs(maxLv - w.seaY - 6) < 0.01 && !w.wave && steps === sim.WAVE.rise + sim.WAVE.hold + sim.WAVE.fall + sim.WAVE.tail + 1, '最高 ' + maxLv.toFixed(2));
   // 海面 18 照地形算打到 baseH < 18 的地方（z 約 104），網格裡要真的有水到那裡
   ok('M17', '水打到岸上：沒蓋東西的地方（x 20）水到 z 106 以內', reach <= 106, 'z ' + reach);
   ok('M17', '退得掉：浪過了 300 步，水剩最多時的一成以下', end.water < peak * 0.1, (end.water / 255).toFixed(0) + ' / ' + (peak / 255).toFixed(0) + ' 格');
+  // 沙灘本身起伏的凹槽不留水、沙面上不留一層水（waterWant 從沙面往上算、整個坑一起決定，D032）
+  ok('M17', '沒蓋東西的沙灘退完，沙面上一滴水都不留（不會留一窪一窪的）', left === 0, (left / 255).toFixed(2) + ' 格');
   // 圍起來的也會滲一點：泡水的沙牆會往外滑，滑的時候水跟沙換位置（D017 的 moveSand），水就慢慢滲進去
   ok('M17', '沒擋的坑留著水；用沙圍起來的坑進的水不到沒擋的一半', openEnd > 5 && ringMax < openMax * 0.5, '沒擋的坑最多 ' + openMax.toFixed(1) + '、最後 ' + openEnd.toFixed(1) + ' 格；圍起來的最多 ' + ringMax.toFixed(1));
   ok('M17', '城堡塔被打掉一些（3% 以上）但還站著（60% 以上）、城牆被打掉 15% 以上', tower1 < tower0 * 0.97 && tower1 > tower0 * 0.6 && wall1 < wall0 * 0.85,
      '塔 ' + (tower1 / tower0 * 100).toFixed(1) + '%、牆 ' + (wall1 / wall0 * 100).toFixed(1) + '%（打下來 ' + (w.surged / 255).toFixed(0) + ' 格）');
-  ok('M17', '沒蓋東西的沙灘（' + keep.length + ' 柱）沒被沖低（0.05 格以內）；總沙量不變', moved < 0.05 && end.sand === sand0, '最多低了 ' + moved.toFixed(3) + '、沙量差 ' + (end.sand - sand0));
+  // 城堡前面本來就會落一些沙（約 1 格）；撒出網格的沙原本夾回最靠海那一排時堆到 3 格
+  ok('M17', '沒蓋東西的沙灘（' + keep.length + ' 柱）沒被沖低（0.05 格以內）；少掉的沙剛好是被海帶走的；最靠海那一排沒堆成沙丘（2 格以內）',
+     moved < 0.05 && sand0 - end.sand === w.washed && edgeUp < 2,
+     '最多低了 ' + moved.toFixed(3) + '、少了 ' + (sand0 - end.sand) + '（被海帶走 ' + w.washed + '）、海邊最多高了 ' + edgeUp.toFixed(2));
   // 對照：沒有浪，城堡旁邊倒一大堆水
   const w2 = sim.createWorld();
   sim.initBeach(w2);

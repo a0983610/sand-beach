@@ -27,7 +27,7 @@ function sandMaterial() {
 }
 
 /* ---------- 水窪的材質：半透明、亮亮的、表面有小波紋 ---------- */
-function waterMaterial(uTime) {
+function waterMaterial(uTime, sea) {
   const m = new THREE.MeshStandardMaterial({
     color: 0x2aa9f0, roughness: 0.08, metalness: 0.05, transparent: true, opacity: 0.82,
     emissive: 0x0a3d6e, emissiveIntensity: 0.45, depthWrite: false,
@@ -35,12 +35,15 @@ function waterMaterial(uTime) {
   /* aWet：附近有多少水（mesher 算的，見 D017）。0 的地方是乾沙，丟掉不畫；岸邊慢慢變透明 */
   m.onBeforeCompile = (sh) => {
     sh.uniforms.uTime = uTime;
+    sh.uniforms.uMask = sea.uMask; sh.uniforms.uOff = sea.uOff; sh.uniforms.uGrid = sea.uGrid;
     sh.vertexShader = sh.vertexShader
       .replace('#include <common>', '#include <common>\nattribute float aWet;\nvarying float vWf;\nvarying vec3 vWPos;')
       .replace('#include <begin_vertex>', '#include <begin_vertex>\nvWf = aWet;\nvWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
     sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying float vWf;\nvarying vec3 vWPos;\nuniform float uTime;')
-      .replace('#include <clipping_planes_fragment>', '#include <clipping_planes_fragment>\nif (vWf < 0.08) discard;')
+      .replace('#include <common>', '#include <common>\nvarying float vWf;\nvarying vec3 vWPos;\nuniform float uTime;\nuniform sampler2D uMask;\nuniform vec2 uOff;\nuniform vec2 uGrid;')
+      // 浪來時，水到海面高的那幾柱交給海的 shader 畫（跟網格外的海連成一片，見 D032）
+      .replace('#include <clipping_planes_fragment>', '#include <clipping_planes_fragment>\nif (vWf < 0.08) discard;\n' +
+        'if (texture2D(uMask, (vWPos.xz + uOff + 0.5) / uGrid).r >= 0.5) discard;')
       .replace('#include <normal_fragment_begin>', '#include <normal_fragment_begin>\n' +
         'normal = normalize(normal + vec3(sin(vWPos.x * 1.1 + uTime * 2.3) * 0.07 + sin(vWPos.z * 0.7 - uTime * 1.3) * 0.05, 0.0,' +
         ' cos(vWPos.z * 1.3 + uTime * 1.9) * 0.07 + cos(vWPos.x * 0.6 + uTime * 1.1) * 0.05));')
@@ -179,7 +182,9 @@ function build(renderer, scene, world, sim) {
     wetUpTo = level;
     const col = groundGeo.attributes.color.array, wet = groundGeo.attributes.aWet.array;
     for (const p of coast) {
-      const v = p.h < level ? 1 : p.wet;
+      // 網格裡的沙面顏色是表面上下 2×2×2 取平均的濕度（上面一半是空氣），濕透的沙看起來沒有全濕那麼深；
+      // 這裡用 0.65 跟網格裡濕透的沙顏色最接近（D032 讀畫面的像素比過 0.5、0.65）
+      const v = p.h < level ? Math.max(p.wet, 0.65) : p.wet;
       SandMesher.sandColor(tmpC, 0, v, 0.5, 1, p.i, 0, p.j);
       col[p.k * 3] = tmpC[0]; col[p.k * 3 + 1] = tmpC[1]; col[p.k * 3 + 2] = tmpC[2];
       wet[p.k] = v;
@@ -188,12 +193,39 @@ function build(renderer, scene, world, sim) {
     groundGeo.attributes.aWet.needsUpdate = true;
   }
 
+  /* 海的遮罩（見 D032）：網格每一柱一格，浪來的時候「水到海面高」的柱子是 255。
+     海的 shader 只在這些柱子畫進網格裡，水窪的材質在這些柱子讓開——浪水跟網格外的海用同一支 shader 畫，接得起來。
+     平常（沒浪）全是 0：網格裡的水照舊用水窪的材質。 */
+  const maskData = new Uint8Array(NX * NZ);
+  const maskTex = new THREE.DataTexture(maskData, NX, NZ, THREE.RedFormat, THREE.UnsignedByteType);
+  maskTex.magFilter = maskTex.minFilter = THREE.LinearFilter;
+  maskTex.needsUpdate = true;
+  const colBase = new Float32Array(NX * NZ);
+  for (let z = 0; z < NZ; z++) for (let x = 0; x < NX; x++) colBase[z * NX + x] = sim.baseH(world, x, z);
+  let maskOn = false;
+  function setSeaMask(active, lv) {
+    if (!active) {
+      if (maskOn) { maskData.fill(0); maskTex.needsUpdate = true; maskOn = false; }
+      return;
+    }
+    maskOn = true;
+    const y = Math.floor(lv + 0.25);             // 海面往下 0.25 格那一點在哪一層
+    const ok = y >= 0 && y < world.NY;
+    for (let z = 0; z < NZ; z++) for (let x = 0; x < NX; x++) {
+      const c = z * NX + x;
+      // 海的 shader 本身在地形高過海面 0.4 的地方不畫，這裡也不交給它（不然兩邊都不畫）
+      maskData[c] = ok && lv - colBase[c] > -0.3 && world.A[(y * NZ + z) * NX + x] >= 40 ? 255 : 0;
+    }
+    maskTex.needsUpdate = true;
+  }
+  const seaShared = { uMask: { value: maskTex }, uOff: { value: new THREE.Vector2(NX / 2, NZ / 2) }, uGrid: { value: new THREE.Vector2(NX, NZ) } };
+
   /* 海：顏色、透明度、浪花都看地形的深淺（GLSL 裡重算 baseH） */
   const sea = new THREE.Mesh(new THREE.PlaneGeometry(1800, 1800, 180, 180), new THREE.ShaderMaterial({
     transparent: true, depthWrite: false,
     uniforms: { uTime, uSun: { value: sunDir }, uHor: { value: HORIZON }, uSea: { value: world.seaY }, uSea0: { value: world.seaY },
                 uPool: { value: new THREE.Color(0x4fb8ee) },
-                uOff: { value: new THREE.Vector2(NX / 2, NZ / 2) }, uGrid: { value: new THREE.Vector2(NX, NZ) },
+                uOff: seaShared.uOff, uGrid: seaShared.uGrid, uMask: seaShared.uMask,
                 uShallow: { value: new THREE.Color(0x7fe6dc) }, uMid: { value: new THREE.Color(0x35c0d8) },
                 uDeep: { value: new THREE.Color(0x1f86c8) }, uSky: { value: new THREE.Color(0xc8ecff) } },
     vertexShader: 'uniform float uTime; varying vec3 vW; varying vec3 vN;\n' +
@@ -203,7 +235,7 @@ function build(renderer, scene, world, sim) {
       ' vN = normalize(vec3(-(0.011 * cos(wp.x * 0.05 + uTime * 1.1) + 0.012 * cos((wp.x + wp.z) * 0.15 + uTime * 2.2)), 1.0,' +
       ' -(0.0112 * cos(wp.z * 0.07 - uTime * 1.4) + 0.012 * cos((wp.x + wp.z) * 0.15 + uTime * 2.2))));\n' +
       ' vW = wp.xyz; gl_Position = projectionMatrix * viewMatrix * wp; }',
-    fragmentShader: 'uniform float uTime; uniform vec3 uSun; uniform vec3 uHor; uniform float uSea; uniform float uSea0; uniform vec3 uPool; uniform vec2 uOff; uniform vec2 uGrid;\n' +
+    fragmentShader: 'uniform float uTime; uniform vec3 uSun; uniform vec3 uHor; uniform float uSea; uniform float uSea0; uniform vec3 uPool; uniform vec2 uOff; uniform vec2 uGrid; uniform sampler2D uMask;\n' +
       'uniform vec3 uShallow; uniform vec3 uMid; uniform vec3 uDeep; uniform vec3 uSky;\n' +
       'varying vec3 vW; varying vec3 vN;\n' + baseHGlsl(world) + '\n' +
       'float hsh(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }\n' +
@@ -211,8 +243,8 @@ function build(renderer, scene, world, sim) {
       ' return mix(mix(hsh(i), hsh(i + vec2(1, 0)), f.x), mix(hsh(i + vec2(0, 1)), hsh(i + vec2(1, 1)), f.x), f.y); }\n' +
       'void main(){ float d = uSea - baseH(vW.xz + uOff);\n' +
       ' if (d < -0.4) discard;\n' +
-      // 浪漲上來時海面會蓋到網格裡面：網格裡的水由格子自己畫（被城牆擋住的地方才不會有水，見 D029）
-      ' vec2 gg = vW.xz + uOff; if (gg.x > 0.0 && gg.x < uGrid.x - 1.0 && gg.y > 0.0 && gg.y < uGrid.y - 1.0) discard;\n' +
+      // 網格裡面：只畫「水到海面高」的那幾柱（遮罩），其他的由格子自己畫——被城牆擋住的地方才不會有海（見 D029、D032）
+      ' vec2 gg = vW.xz + uOff; if (gg.x > 0.0 && gg.x < uGrid.x - 1.0 && gg.y > 0.0 && gg.y < uGrid.y - 1.0 && texture2D(uMask, (gg + 0.5) / uGrid).r < 0.5) discard;\n' +
       ' vec3 c = mix(uShallow, uMid, smoothstep(0.0, 3.0, d)); c = mix(c, uDeep, smoothstep(3.0, 14.0, d));\n' +
       ' vec3 V = normalize(cameraPosition - vW); vec3 N = normalize(vN + vec3(nse(vW.xz * 0.25 + uTime * 0.3) - 0.5, 0.0, nse(vW.zx * 0.25 - uTime * 0.25) - 0.5) * 0.12);\n' +
       ' float fr = pow(1.0 - max(dot(V, N), 0.0), 4.0);\n' +
@@ -223,7 +255,7 @@ function build(renderer, scene, world, sim) {
       ' float ring = smoothstep(0.08, 0.0, abs(d - (1.6 + wave))) * 0.7 * nse(vW.xz * 0.9 - uTime * 0.4);\n' +
       ' c = mix(c, vec3(1.0), clamp(foam + ring, 0.0, 1.0));\n' +
       ' float a = mix(0.42, 0.93, smoothstep(0.0, 5.0, d)); a = max(a, clamp(foam + ring, 0.0, 1.0)); a *= smoothstep(-0.4, 0.05, d);\n' +
-      // 浪漲上來的時候，網格外淺淺的那片海藍一點、不透明一點，跟網格裡的水接得上（見 D029）
+      // 浪漲上來的時候，淺淺的那片海藍一點、不透明一點，看得出水衝上沙灘（見 D029）
       ' float rise = smoothstep(0.3, 2.0, uSea - uSea0) * smoothstep(0.0, 0.5, d); c = mix(c, uPool, rise * 0.55); a = max(a, 0.8 * rise);\n' +
       ' float fogF = smoothstep(320.0, 900.0, length(cameraPosition - vW)); c = mix(c, uHor, fogF);\n' +
       ' gl_FragColor = vec4(c, a);\n' +
@@ -238,9 +270,10 @@ function build(renderer, scene, world, sim) {
 
   return {
     uTime, sandMat, sun,
-    waterMat: waterMaterial(uTime),
+    waterMat: waterMaterial(uTime, seaShared),
     /* 浪來的時候海面跟著漲（見 D029）：網格外的海用這個高度畫，岸邊的浪花跟著往上走 */
     setSeaLevel(h) { sea.position.y = h; sea.material.uniforms.uSea.value = h; },
+    setSeaMask, get maskData() { return maskData; },
     get seaLevel() { return sea.position.y; },
     setWetUpTo, get wetUpTo() { return wetUpTo; },
     update(t) {
