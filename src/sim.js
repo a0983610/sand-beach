@@ -46,6 +46,8 @@ function createWorld(opt) {
     absorb: opt.absorb !== false,             // 水會不會被沙吸走（測水量守恆時關掉）
     rand: mulberry32(opt.seed != null ? opt.seed : 1),
     tick: 0,
+    wave: null,                               // 正在打上來的浪（見 D029）
+    surged: 0,
   };
 }
 
@@ -88,6 +90,7 @@ function initBeach(w) {
   }
   w.awake.fill(0); w.dirty.fill(1); w.wdirty.fill(1);
   w.tick = 0;
+  w.wave = null;
 }
 
 /* ---------- 取樣：網格外照地形公式算（給 mesher、raycast 用） ---------- */
@@ -300,6 +303,7 @@ function waterCell(w, i, x, y, z) {
     if (A[i] && A[i] <= 2 && y > 0 && D[i - L] >= 128 && A[i + (y < w.NY - 1 ? L : 0)] === 0) { A[i] = 0; markCell(w, x, y, z, true); changed = true; }   // 薄到看不見就算蒸發
     if (!A[i]) return changed;
   }
+  if (w.wave && A[i] >= SURGE.minWater && surge(w, i, x, y, z)) changed = true;
   /* 往旁邊攤：跟隔壁同一層比，差超過 3 才流，一次流差的四分之一 */
   const r0 = (w.rand() * 4) | 0;
   for (let k = 0; k < 4; k++) {
@@ -316,6 +320,160 @@ function waterCell(w, i, x, y, z) {
     changed = true;
   }
   return changed;
+}
+
+/* ---------- 海浪（見 開發筆記 D029）----------
+   startWave 之後海面照時間升上去（rise）、停一下（hold）、退回海平面（fall），再留一段時間讓水流回去（tail）。
+   - 漲的時候：從最靠海那一排往岸上找「水面以下、沒被沙擋住、連得到海」的格子（BFS），灌到水面那麼高。
+     一步最多往岸上多走 speed 格，看起來是一片水衝上來；被城牆、沙堆擋住的後面灌不到，護城河連得到海就會灌滿。
+     原本水的規則（D017）攤得太慢：水面升到 18 格，水只往岸上爬了約 10 格（2026-12-14 探針），所以漲的時候不靠它。
+   - 退的時候：最靠海那兩排的水降回水面高度，岸上的水照原本的規則流回去、被沙吸走；坑裡的水留著。
+   - 浪還在的時候多一條規則 surge：水旁邊比水高出一截的沙（城堡、沙堆的側面）會被打下來掉進水裡，越黏越打不動。
+     平常倒水、噴水不會沖沙。時間用步數算（一秒 90 步），測試才押得住。 */
+const WAVE = { rise: 100, hold: 45, fall: 150, tail: 200, speed: 0.4, reach: 46 };
+const SURGE = { k: 18, minWater: 60, wall: 160 };   // k、wall 的取法見 D029（探針比過 k 7／12／18／30、wall 64／160）
+const smooth01 = t => t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t);
+function waveLevel(w) {
+  const v = w.wave;
+  if (!v) return w.seaY;
+  const t = v.t, a = WAVE.rise, b = a + WAVE.hold, c = b + WAVE.fall;
+  const e = t < a ? smooth01(t / a) : t < b ? 1 : t < c ? 1 - smooth01((t - b) / WAVE.fall) : 0;
+  return w.seaY + v.amp * e;
+}
+function startWave(w, amp) {
+  w.wave = { t: 0, amp: amp, total: WAVE.rise + WAVE.hold + WAVE.fall + WAVE.tail };
+  w.surged = 0;                               // 這一波打下來多少沙（測試、探針看）
+  w._spillT = -99;
+}
+/* 一格灌到水面 lv 要多少水（格子 y 佔 y-0.5～y+0.5） */
+function waterWant(w, i, y, lv) {
+  const f = lv - (y - 0.5), room = 255 - w.D[i];
+  return f >= 1 ? room : f > 0 ? Math.min(room, Math.round(f * 255)) : 0;
+}
+function waveTick(w) {
+  const v = w.wave;
+  v.t++;
+  if (v.t > v.total) { w.wave = null; return; }
+  const lv = waveLevel(w);
+  if (v.t <= WAVE.rise + WAVE.hold) { if (v.t & 1) flood(w, lv, Math.min(WAVE.reach, v.t * WAVE.speed)); return; }
+  if (v.t - w._spillT >= 20) { spillHeights(w); w._spillT = v.t; }   // 沙會被浪打掉，隔一陣子重算
+  if (v.t & 1) ebb(w, lv);
+}
+/* 每一柱的「溢出高度」：水要漲到多高才流得到海（從最靠海那一排往岸上 priority-flood，沿路最高的沙面）。
+   沙灘的斜坡上＝那柱自己的沙面（水都流得下去）；坑、護城河＝坑邊最低的地方（低於它的水流不出去） */
+function spillHeights(w) {
+  const { NX, NZ } = w, n = NX * NZ;
+  if (!w._spill) w._spill = { h: new Float32Array(n), s: new Float32Array(n), done: new Uint8Array(n), heap: new Int32Array(n * 4), key: new Float32Array(n * 4) };
+  const sp = w._spill, h = sp.h, done = sp.done, heap = sp.heap, key = sp.key;
+  for (let z = 0; z < NZ; z++) for (let x = 0; x < NX; x++) sp.s[z * NX + x] = surfaceY(w, x, z);
+  done.fill(0);
+  let size = 0;
+  const push = (c, k) => {
+    let j = size++;
+    while (j > 0) { const p = (j - 1) >> 1; if (key[p] <= k) break; heap[j] = heap[p]; key[j] = key[p]; j = p; }
+    heap[j] = c; key[j] = k;
+  };
+  const pop = () => {
+    const top = heap[0], last = heap[--size], lk = key[size];
+    let j = 0;
+    for (;;) { let c = 2 * j + 1; if (c >= size) break; if (c + 1 < size && key[c + 1] < key[c]) c++; if (key[c] >= lk) break; heap[j] = heap[c]; key[j] = key[c]; j = c; }
+    heap[j] = last; key[j] = lk;
+    return top;
+  };
+  for (let x = 0; x < NX; x++) { const c = (NZ - 1) * NX + x; h[c] = sp.s[c]; done[c] = 1; push(c, h[c]); }
+  while (size) {
+    const c = pop(), z = (c / NX) | 0, x = c - z * NX, hc = h[c];
+    for (let k = 0; k < 4; k++) {
+      const nx = x + DIR4[k][0], nz = z + DIR4[k][1];
+      if (nx < 0 || nz < 0 || nx >= NX || nz >= NZ) continue;
+      const m = nz * NX + nx;
+      if (done[m]) continue;
+      done[m] = 1;
+      h[m] = Math.max(hc, sp.s[m]);
+      push(m, h[m]);
+    }
+  }
+}
+/* 退：每一柱高過「溢出高度」和現在的水面的水，每次退三成，流回海裡。
+   坑、護城河裡低於坑邊的水留著（之後照 D017 慢慢滲掉）；但不到 0.6 格深的小窪（沙灘本身高高低低積的）也退掉，
+   不然退完整片沙灘留著一條一條的水（2026-12-14 截圖） */
+const PUDDLE = 0.6;
+function ebb(w, lv) {
+  const { NX, NZ, NY, A, L } = w, sh = w._spill.h, ss = w._spill.s;
+  for (let z = 0; z < NZ; z++) for (let x = 0; x < NX; x++) {
+    const c = z * NX + x;
+    const out = Math.max(sh[c] - ss[c] >= PUDDLE ? sh[c] : ss[c], lv);
+    for (let y = Math.max(0, Math.floor(out - 0.5)); y < NY; y++) {
+      const i = (y * NZ + z) * NX + x;
+      if (!A[i]) continue;
+      const want = waterWant(w, i, y, out);
+      if (A[i] <= want) continue;
+      A[i] = Math.max(want, A[i] - Math.max(3, Math.ceil(A[i] * 0.3)));
+      markCell(w, x, y, z, true);
+      w.awake[((y >> 4) * w.CZ + (z >> 4)) * w.CX + (x >> 4)] = AWAKE_STEPS;
+    }
+  }
+}
+/* 漲：從 z = NZ-1 那一排開始 BFS，走得到的格子（沙量 < 160、在水面以下）灌到水面高；最多走 maxD 步 */
+function flood(w, lv, maxD) {
+  const { NX, NZ, NY, D, A, L, N } = w;
+  if (!w._flood) w._flood = { seen: new Uint32Array(N), q: new Int32Array(N), stamp: 0 };
+  const fl = w._flood, seen = fl.seen, q = fl.q;
+  const stamp = ++fl.stamp;
+  const top = Math.min(NY - 1, Math.ceil(lv));
+  const open = (i, y) => D[i] < 160 && y - 0.5 < lv && seen[i] !== stamp;
+  let head = 0, tail = 0;
+  const z = NZ - 1;
+  for (let x = 0; x < NX; x++) for (let y = 0; y <= top; y++) {
+    const i = (y * NZ + z) * NX + x;
+    if (open(i, y)) { seen[i] = stamp; q[tail++] = i; }
+  }
+  for (let d = 0; d <= maxD && head < tail; d++) {
+    const end = tail;
+    for (; head < end; head++) {
+      const i = q[head];
+      const y = (i / L) | 0, r = i - y * L, zz = (r / NX) | 0, x = r - zz * NX;
+      const want = waterWant(w, i, y, lv);
+      if (A[i] < want) {
+        A[i] = want;
+        markCell(w, x, y, zz, true);
+        w.awake[((y >> 4) * w.CZ + (zz >> 4)) * w.CX + (x >> 4)] = AWAKE_STEPS;
+      }
+      if (x > 0 && open(i - 1, y)) { seen[i - 1] = stamp; q[tail++] = i - 1; }
+      if (x < NX - 1 && open(i + 1, y)) { seen[i + 1] = stamp; q[tail++] = i + 1; }
+      if (zz > 0 && open(i - NX, y)) { seen[i - NX] = stamp; q[tail++] = i - NX; }
+      if (zz < NZ - 1 && open(i + NX, y)) { seen[i + NX] = stamp; q[tail++] = i + NX; }
+      if (y > 0 && open(i - L, y - 1)) { seen[i - L] = stamp; q[tail++] = i - L; }
+      if (y < top && open(i + L, y + 1)) { seen[i + L] = stamp; q[tail++] = i + L; }
+    }
+  }
+}
+/* 浪打牆：打下來的沙被浪帶走，往海那邊撒開，落在離牆 4～14 格的地方
+   （落在牆腳、或都落在同一圈的話會堆成一道堤把牆護住，浪就打不動了；沙量不變） */
+function surge(w, i, x, y, z) {
+  const D = w.D, W = w.W, NX = w.NX, NZ = w.NZ, L = w.L;
+  if (y + 1 >= w.NY) return false;
+  let box = null;
+  for (let k = 0; k < 4; k++) {
+    const d = DIR4[k], nx = x + d[0], nz = z + d[1];
+    if (nx < 0 || nz < 0 || nx >= NX || nz >= NZ) continue;
+    const n = i + d[0] + d[1] * NX;
+    if (D[n] < 128 || D[n + L] < SURGE.wall) continue;        // 旁邊那柱要比這格水高出一截（沙灘本身的緩坡不算）
+    const t = Math.min(D[n], Math.round(SURGE.k * w.A[i] / 255 * (1.15 - cohesion(w, n)) * (0.6 + w.rand() * 0.8)));
+    if (t <= 0) continue;
+    if (!box) box = newBox();
+    D[n] -= t;
+    if (!D[n]) { W[n] = 0; w.F[n] = 0; w.S[n] = 0; }
+    grow(box, nx, y, nz);
+    w.surged += t;
+    // 往「離開牆」加上「往海」的方向，隨機偏一點
+    let ux = -d[0] + (w.rand() - 0.5) * 1.6, uz = -d[1] + 1.2 + (w.rand() - 0.5) * 1.6;
+    const ul = Math.hypot(ux, uz) || 1, r = 4 + w.rand() * 10;
+    const put = dropOn(w, Math.round(x + ux / ul * r), Math.round(z + uz / ul * r), t, 255, 40, box);
+    if (put < t) addSand(w, n, t - put, 255, 40);              // 放不下（堆到頂了）就放回去
+  }
+  if (box) touchGrown(w, box);
+  return !!box;
 }
 
 /* 地下水：挖到海平面以下的洞，洞底慢慢滲水上來（見 D017） */
@@ -352,6 +510,7 @@ function stepChunk(w, cx, cy, cz) {
 /* 一步：從下往上算醒著的區塊（沙一步最多掉一格） */
 function step(w) {
   w.tick++;
+  if (w.wave) waveTick(w);
   const { CX, CY, CZ, awake } = w;
   let active = 0;
   for (let cy = 0; cy < CY; cy++) for (let cz = 0; cz < CZ; cz++) for (let cx = 0; cx < CX; cx++) {
@@ -852,6 +1011,7 @@ const api = {
   dig, massNear, dump, press, pour, takeWater, stamp, MOLDS,
   rake, RAKE, sprinkle,
   raycast, totals, awakeCount, snapshot, restore, createHistory,
+  startWave, waveLevel, WAVE,
   sandAt: (w, x, y, z) => tri(w, x, y, z, sampleD),     // 任一點的沙量（內插，128 以上算在沙裡面；小東西判斷撐不撐得住用）
 };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;

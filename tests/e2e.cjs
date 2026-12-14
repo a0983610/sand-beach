@@ -35,10 +35,12 @@ function ok(id, name, cond, detail) {
   console.log((cond ? '  ✓ ' : '  ✗ ') + id + ' ' + name + (detail ? '：' + detail : ''));
 }
 
-/* 分兩檔（見 開發筆記 D023）：--tier commit 扣掉 FULL_ONLY 那幾條，預設 full 全跑。
-   扣掉的是各要 10 秒以上、規則已經有模擬層守著（M13～M15），這裡只驗接線、只在動到那個功能時才會壞的。
+/* 分兩檔（見 開發筆記 D023、D031）：--tier commit 扣掉 FULL_ONLY 那幾條，預設 full 全跑。
+   扣掉的是各要 10 秒以上、只在動到那個功能時才會壞的：耙子、篩子、存檔、上一步（規則有模擬層 M13～M16 守著）；
+   小東西、小螃蟹（不改格子，沒有模擬層的規則可守，只在動到 props.js、crabs.js 時才會壞）。
+   E15 匯出也要 15 秒，但照 D023〈後續〉留在快速檔：遊戲多載別種檔時匯出的那份會開不起來，要每次驗。
    被扣掉的那幾條宣告的變數不能給別條讀（跳掉就沒有了）；共用的小工具寫在它們外面。 */
-const FULL_ONLY = ['E10', 'E11', 'E14'];
+const FULL_ONLY = ['E10', 'E11', 'E14', 'E17', 'E18', 'E21'];
 const TIER = (() => {
   const k = process.argv.indexOf('--tier');
   const v = k > 0 ? process.argv[k + 1] : 'full';
@@ -340,54 +342,56 @@ async function main() {
        '關 ' + off.lv.toFixed(3) + '、開 ' + on.lv.toFixed(3));
 
     /* ---------- E17 上一步（D026）：挖一鏟後按 Ctrl+Z、按「上一步」，格子和鏟子回到挖之前；整平之後按上一步，沙灘回來 ---------- */
-    console.log('E17 上一步');
-    await page.click('#toolbar .tbtn[data-tool="shovel"]');
-    await asleep();
-    const fpU0 = await finger();
-    await clickAt(70, 50);
-    await asleep();
-    const fpU1 = await finger();
-    await page.keyboard.press('Control+z'); await page.waitForTimeout(200);
-    const fpU2 = await finger();
-    ok('E17', '挖一鏟後按 Ctrl+Z：格子、鏟子回到挖之前', fpU1 !== fpU0 && fpU2 === fpU0, fpU0 + ' → ' + fpU1 + ' → ' + fpU2);
-    await clickAt(70, 50);
-    await clickAt(50, 44);                                   // 挖、倒：兩步
-    await page.click('#btnUndo'); await page.waitForTimeout(200);
-    const fpU3 = await finger();
-    await page.click('#btnUndo'); await page.waitForTimeout(200);
-    const fpU4 = await finger();
-    ok('E17', '挖、倒之後按兩次「上一步」：先回到倒之前（鏟子裡有沙）、再回到挖之前', /\/[1-9]/.test(fpU3) && fpU4 === fpU0, fpU3 + ' → ' + fpU4);
-    await page.click('#btnReset'); await page.click('#cfYes'); await page.waitForTimeout(200);
-    const fpU5 = await finger();
-    await page.keyboard.press('Control+z'); await page.waitForTimeout(200);
-    const fpU6 = await finger();
-    ok('E17', '整平之後按上一步：沙灘回來', fpU5 !== fpU0 && fpU6 === fpU0);
+    if (run('E17', '上一步')) {
+      await page.click('#toolbar .tbtn[data-tool="shovel"]');
+      await asleep();
+      const fpU0 = await finger();
+      await clickAt(70, 50);
+      await asleep();
+      const fpU1 = await finger();
+      await page.keyboard.press('Control+z'); await page.waitForTimeout(200);
+      const fpU2 = await finger();
+      ok('E17', '挖一鏟後按 Ctrl+Z：格子、鏟子回到挖之前', fpU1 !== fpU0 && fpU2 === fpU0, fpU0 + ' → ' + fpU1 + ' → ' + fpU2);
+      await clickAt(70, 50);
+      await clickAt(50, 44);                                   // 挖、倒：兩步
+      await page.click('#btnUndo'); await page.waitForTimeout(200);
+      const fpU3 = await finger();
+      await page.click('#btnUndo'); await page.waitForTimeout(200);
+      const fpU4 = await finger();
+      ok('E17', '挖、倒之後按兩次「上一步」：先回到倒之前（鏟子裡有沙）、再回到挖之前', /\/[1-9]/.test(fpU3) && fpU4 === fpU0, fpU3 + ' → ' + fpU4);
+      await page.click('#btnReset'); await page.click('#cfYes'); await page.waitForTimeout(200);
+      const fpU5 = await finger();
+      await page.keyboard.press('Control+z'); await page.waitForTimeout(200);
+      const fpU6 = await finger();
+      ok('E17', '整平之後按上一步：沙灘回來', fpU5 !== fpU0 && fpU6 === fpU0);
+    }
 
     /* ---------- E18 小東西（D027）：插一支小旗子、放一個貝殼；挖掉旗子底下的沙，旗子掉到洞底；點貝殼拿起來，按上一步又回來 ---------- */
-    console.log('E18 小東西');
-    await page.click('#toolbar .tbtn[data-tool="deco"]');
-    await page.click('#decos .mbtn[data-deco="flag"]');
-    await clickAt(46, 76);
-    await page.click('#decos .mbtn[data-deco="shell"]');
-    await clickAt(54, 76);
-    const pr0 = await page.evaluate(() => ({ list: __sand.props.list(), surf: __sand.sim.surfaceY(__sand.world, 46, 76) }));
-    const flag0 = pr0.list.find(p => p.k === 'flag');
-    ok('E18', '點沙灘：插了一支小旗子、放了一個貝殼，旗子在沙面上', pr0.list.length === 2 && flag0 && pr0.list.some(p => p.k === 'shell') &&
-       Math.abs(flag0.y - pr0.surf) < 1, pr0.list.map(p => p.k + '@' + p.x.toFixed(0) + ',' + p.y.toFixed(1) + ',' + p.z.toFixed(0)).join(' ') + '（沙面 ' + pr0.surf.toFixed(1) + '）');
-    await page.click('#toolbar .tbtn[data-tool="shovel"]');
-    await clickAt(46, 76);
-    await page.waitForFunction(() => !__sand.props.items.some(p => p.falling), null, { timeout: 10000 }).catch(() => {});
-    await page.waitForTimeout(600);
-    const flag1 = await page.evaluate(() => { const p = __sand.props.items.find(q => q.kind === 'flag'); return { y: p.y, falling: p.falling, below: __sand.sim.sandAt(__sand.world, p.x, p.y - 0.7, p.z) }; });
-    ok('E18', '挖掉旗子底下的沙：旗子掉下去，停在洞底的沙上', flag1.y < flag0.y - 1.5 && !flag1.falling && flag1.below >= 128, 'y ' + flag0.y.toFixed(1) + ' → ' + flag1.y.toFixed(1));
-    await page.click('#toolbar .tbtn[data-tool="deco"]');
-    const shellAt = await page.evaluate(() => { const p = __sand.props.items.find(q => q.kind === 'shell'); return __sand.screenOf(p.x, p.y + 0.8, p.z); });
-    await page.mouse.move(shellAt.x, shellAt.y); await page.waitForTimeout(250);
-    await page.mouse.down(); await page.waitForTimeout(60); await page.mouse.up(); await page.waitForTimeout(250);
-    const pr2 = await page.evaluate(() => __sand.props.list().map(p => p.k).join());
-    await page.keyboard.press('Control+z'); await page.waitForTimeout(200);
-    const pr3 = await page.evaluate(() => __sand.props.list().map(p => p.k).join());
-    ok('E18', '點貝殼：拿起來；按上一步：貝殼回來', pr2 === 'flag' && pr3.split(',').sort().join() === 'flag,shell', pr2 + ' → ' + pr3);
+    if (run('E18', '小東西')) {
+      await page.click('#toolbar .tbtn[data-tool="deco"]');
+      await page.click('#decos .mbtn[data-deco="flag"]');
+      await clickAt(46, 76);
+      await page.click('#decos .mbtn[data-deco="shell"]');
+      await clickAt(54, 76);
+      const pr0 = await page.evaluate(() => ({ list: __sand.props.list(), surf: __sand.sim.surfaceY(__sand.world, 46, 76) }));
+      const flag0 = pr0.list.find(p => p.k === 'flag');
+      ok('E18', '點沙灘：插了一支小旗子、放了一個貝殼，旗子在沙面上', pr0.list.length === 2 && flag0 && pr0.list.some(p => p.k === 'shell') &&
+         Math.abs(flag0.y - pr0.surf) < 1, pr0.list.map(p => p.k + '@' + p.x.toFixed(0) + ',' + p.y.toFixed(1) + ',' + p.z.toFixed(0)).join(' ') + '（沙面 ' + pr0.surf.toFixed(1) + '）');
+      await page.click('#toolbar .tbtn[data-tool="shovel"]');
+      await clickAt(46, 76);
+      await page.waitForFunction(() => !__sand.props.items.some(p => p.falling), null, { timeout: 10000 }).catch(() => {});
+      await page.waitForTimeout(600);
+      const flag1 = await page.evaluate(() => { const p = __sand.props.items.find(q => q.kind === 'flag'); return { y: p.y, falling: p.falling, below: __sand.sim.sandAt(__sand.world, p.x, p.y - 0.7, p.z) }; });
+      ok('E18', '挖掉旗子底下的沙：旗子掉下去，停在洞底的沙上', flag1.y < flag0.y - 1.5 && !flag1.falling && flag1.below >= 128, 'y ' + flag0.y.toFixed(1) + ' → ' + flag1.y.toFixed(1));
+      await page.click('#toolbar .tbtn[data-tool="deco"]');
+      const shellAt = await page.evaluate(() => { const p = __sand.props.items.find(q => q.kind === 'shell'); return __sand.screenOf(p.x, p.y + 0.8, p.z); });
+      await page.mouse.move(shellAt.x, shellAt.y); await page.waitForTimeout(250);
+      await page.mouse.down(); await page.waitForTimeout(60); await page.mouse.up(); await page.waitForTimeout(250);
+      const pr2 = await page.evaluate(() => __sand.props.list().map(p => p.k).join());
+      await page.keyboard.press('Control+z'); await page.waitForTimeout(200);
+      const pr3 = await page.evaluate(() => __sand.props.list().map(p => p.k).join());
+      ok('E18', '點貝殼：拿起來；按上一步：貝殼回來', pr2 === 'flag' && pr3.split(',').sort().join() === 'flag,shell', pr2 + ' → ' + pr3);
+    }
 
     /* ---------- E19 拍照（D028）：按「拍照」跳出照片（PNG，看得到天空和沙）、可以存成「沙灘照片-日期-時間.png」，有喀嚓聲 ---------- */
     console.log('E19 拍照');
@@ -408,6 +412,70 @@ async function main() {
     ok('E19', '「存到電腦」存成 沙灘照片-日期-時間.png，喀嚓響一聲', /^沙灘照片-\d{8}-\d{6}\.png$/.test(ph.dl) && ph.same && ph.shots === shots0 + 1, ph.dl);
     await page.click('#photoClose');
     ok('E19', '按「好了」關掉照片', await page.evaluate(() => !document.getElementById('photo').classList.contains('show')));
+
+    /* ---------- E21 小螃蟹（D030）：三隻都站在沙面上、會走；在一隻旁邊 15 格挖個洞，有一隻跑去躲在洞底 ---------- */
+    if (run('E21', '小螃蟹')) {
+      const crabNow = () => page.evaluate(() => __sand.crabs.items.map(c => ({ x: c.x, z: c.z, y: c.y, sink: c.sink, state: c.state, ground: __sand.crabs.heightAt(c.x, c.z) })));
+      const cr0 = await crabNow();
+      await page.waitForTimeout(2500);
+      const cr1 = await crabNow();
+      const onSand = cr1.every(c => c.state === 'hop' || Math.abs(c.y - c.ground) < 1.5);
+      const walked = Math.max(...cr1.map((c, k) => Math.hypot(c.x - cr0[k].x, c.z - cr0[k].z)));
+      ok('E21', cr1.length + ' 隻小螃蟹站在沙面上（差 1.5 格內），2.5 秒內有走動', cr1.length === 3 && onSand && walked > 1,
+         cr1.map(c => c.state + ' ' + (c.y - c.ground).toFixed(2)).join('、') + '；最多走 ' + walked.toFixed(1) + ' 格');
+      // 挑一隻，在牠旁邊 15 格（嚇不到牠，SCARE 9 格）挖個洞
+      const hole = await page.evaluate(() => {
+        const c = __sand.crabs.items[1], w = __sand.world;
+        const hx = c.x + (c.x < w.NX / 2 ? 15 : -15), hz = Math.min(w.NZ - 12, Math.max(12, c.z - 4));
+        return { x: Math.round(hx), z: Math.round(hz) };
+      });
+      await page.click('#toolbar .tbtn[data-tool="shovel"]');
+      if (await page.evaluate(() => __sand.tools.state.load.mass > 0)) await clickAt(64, 64);   // E18 挖過，鏟子裡還有沙：先倒在畫面中間，下一下才是挖
+      const emptied = await page.evaluate(() => __sand.tools.state.load.mass === 0);
+      // 記下挖洞時通知了哪一隻（main 每挖一鏟叫一次 crabs.noteHole）
+      await page.evaluate(() => {
+        const cr = __sand.crabs, orig = cr.noteHole; window.__holes = []; window.__trail = [];
+        cr.noteHole = (x, y, z) => { const c = orig(x, y, z); __holes.push({ x, z, k: c ? cr.items.indexOf(c) : -1 }); return c; };
+        window.__trailT = setInterval(() => __trail.push(cr.items.map(c => c.state).join('/')), 1000);
+      });
+      await clickAt(hole.x, hole.z);
+      const note = await page.evaluate(() => __holes[__holes.length - 1] || null);
+      const hid = note && note.k >= 0 && await page.waitForFunction(n => { const c = __sand.crabs.items[n.k]; return c.state === 'hide' && Math.hypot(c.x - n.x, c.z - n.z) < 1.5; },
+                                                                      note, { timeout: 30000 }).then(() => true, () => false);
+      const hider = note && note.k >= 0 && await page.evaluate(n => { const c = __sand.crabs.items[n.k];
+        return { d: Math.hypot(c.x - n.x, c.z - n.z), y: c.y, rim: __sand.sim.surfaceY(__sand.world, Math.round(n.x), Math.round(n.z) - 6) }; }, note);
+      const trail = await page.evaluate(() => { clearInterval(__trailT); return __trail.join(' → '); });
+      ok('E21', '挖了一個洞：離得最近的那隻跑去躲在洞底（比洞邊低）', hid && hider.y < hider.rim - 1,
+         !note ? '挖洞沒有通知螃蟹（鏟子先倒空了：' + emptied + '）' : note.k < 0 ? '45 格內沒有閒著的螃蟹（洞 ' + note.x.toFixed(0) + ',' + note.z.toFixed(0) + '）'
+         : '第 ' + note.k + ' 隻、離洞中心 ' + hider.d.toFixed(1) + ' 格、高 ' + hider.y.toFixed(1) + '（洞邊 ' + hider.rim.toFixed(1) + '）' + (hid ? '' : '；狀態 ' + trail));
+    }
+
+    /* ---------- E20 海浪（D029）：按「叫浪來」：按鈕先不能按、浪聲；海面漲、網格靠海那邊有水、螃蟹往岸上跑；
+       浪過了按鈕又能按、網格外的沙也變濕；按上一步回到浪來之前 ---------- */
+    console.log('E20 海浪');
+    await asleep();
+    const fpW0 = await finger();
+    const waves0 = await page.evaluate(() => Sound.played.wave || 0);
+    await page.click('#btnWave');
+    const wv1 = await page.evaluate(() => ({ dis: document.getElementById('btnWave').disabled, on: !!__sand.world.wave, snd: Sound.played.wave }));
+    ok('E20', '按「叫浪來」：浪開始、按鈕先不能按、浪聲響一次', wv1.on && wv1.dis && wv1.snd === waves0 + 1);
+    // headless 一幀很慢，直接推模擬步數到浪最高的時候，再等一幀讓畫面跟上
+    await page.evaluate(() => { const s = __sand; while (s.world.wave && s.world.wave.t < s.sim.WAVE.rise + 10) s.sim.step(s.world); });
+    await page.waitForTimeout(400);
+    const wv2 = await page.evaluate(() => {
+      const s = __sand, w = s.world; let near = 0;
+      for (let y = 0; y < w.NY; y++) for (let z = w.NZ - 25; z < w.NZ; z++) for (let x = 0; x < w.NX; x++) near += w.A[(y * w.NZ + z) * w.NX + x];
+      return { lv: s.sim.waveLevel(w), sea: s.look.seaLevel, seaY: w.seaY, near: near / 255, crabs: s.crabs.items.map(c => c.state) };
+    });
+    ok('E20', '浪最高的時候：海面漲 4 格以上、畫面的海跟著漲、網格靠海 25 排有水', wv2.lv > wv2.seaY + 4 && Math.abs(wv2.sea - wv2.lv) < 0.5 && wv2.near > 500,
+       '海面 ' + wv2.lv.toFixed(1) + '（畫的 ' + wv2.sea.toFixed(1) + '）、靠海的水 ' + wv2.near.toFixed(0) + ' 格');
+    ok('E20', '螃蟹往岸上跑（或已經在岸上）', wv2.crabs.every(st => st === 'flee' || st === 'hop') || (await page.evaluate(() => __sand.crabs.items.every(c => c.state === 'flee' || c.state === 'hop' || c.z <= 60))), wv2.crabs.join('、'));
+    await page.evaluate(() => { const s = __sand; while (s.world.wave) s.sim.step(s.world); });
+    await page.waitForTimeout(400);
+    const wv3 = await page.evaluate(() => ({ dis: document.getElementById('btnWave').disabled, wet: __sand.look.wetUpTo, seaY: __sand.world.seaY, sea: __sand.look.seaLevel }));
+    ok('E20', '浪過了：按鈕又能按、海面退回去、網格外的沙也打濕到浪最高的地方', !wv3.dis && Math.abs(wv3.sea - wv3.seaY) < 0.01 && wv3.wet > wv3.seaY + 4, '濕到 ' + wv3.wet.toFixed(1));
+    await page.keyboard.press('Control+z'); await page.waitForTimeout(200);
+    ok('E20', '按上一步：回到浪來之前', (await finger()) === fpW0);
 
     /* ---------- E14 存檔：存在第 1 格 → 整平 → 拿出來，每一格跟存的時候一樣；重新開頁面還在；已經存過的格子要按兩次才蓋掉（D021） ---------- */
     if (run('E14', '存檔')) {

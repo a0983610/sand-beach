@@ -1,11 +1,11 @@
 /* ============================================================
-   main.js — 開場、主迴圈、相機、滑鼠鍵盤、畫面上的按鈕、存檔、上一步、音效接線、拍照（見 開發筆記 D018～D022、D025～D028）
+   main.js — 開場、主迴圈、相機、滑鼠鍵盤、畫面上的按鈕、存檔、上一步、音效接線、拍照、叫浪、小螃蟹（見 開發筆記 D018～D022、D025～D030）
    classic script：three、sim、mesher、look、tools 都已經掛在 window 上
    ============================================================ */
 (function () {
 'use strict';
 
-const VERSION = '0.4.0';       // 版本號只放這裡，每次 commit 都跳（見 開發筆記 D012）
+const VERSION = '0.5.0';      // 版本號只放這裡，每次 commit 都跳（見 開發筆記 D012）
 const SIM_HZ = 90;               // 模擬一秒跑幾步（沙一步最多掉一格）
 const MESH_BUDGET_MS = 7;        // 一幀最多花多久重建網格
 
@@ -154,6 +154,7 @@ function boot() {
   function onAction(kind, r) {
     // 音效（見 D025）：挖到沙才沙沙響，濕沙比較悶
     if (kind === 'dig' || kind === 'scoop') { if (r && r.mass > 0) Sound.play(kind, { wet: r.wet > 150 }); }
+    if (kind === 'dig' && r && r.mass > 0) crabs.noteHole(r.cx, r.cy, r.cz);   // 小螃蟹跑去躲（D030）
     else if (kind === 'deco') { if (r.ok) Sound.play('deco'); else toast('沙灘上的小東西放滿了（最多 ' + props.MAX + ' 個），拿起幾個再放吧', 3); }
     else Sound.play(kind);
     if (kind !== 'dig' || !r) return;
@@ -172,6 +173,7 @@ function boot() {
   }
 
   const props = Props.create({ scene, world, sim });
+  const crabs = Crabs.create({ scene, world, sim });
   const tools = Tools.create({ scene, world, sim, look, props, onHint, onAction, onBegin: () => remember() });
 
   /* ---------- 上一步（見 D026）：每次要改沙灘之前記一次，Ctrl+Z 或「上一步」退回去 ---------- */
@@ -186,6 +188,7 @@ function boot() {
     if (!hist.count) { toast('沒有上一步了', 1.5); return; }
     const st = tools.state;
     tools.setTool(st.tool);                      // 停掉正在播的動畫
+    world.wave = null;                           // 浪打到一半退回去：浪也停掉（D029）
     const e = hist.undo();
     st.water = e.water;
     st.load.mass = e.load.mass; st.load.wet = e.load.wet;
@@ -304,6 +307,7 @@ function boot() {
     sim.initBeach(world);
     rebuildAll();
     props.clear();
+    look.setWetUpTo(-1e9);                       // 網格外被浪打濕的沙也回到一開始
     tools.state.load.mass = 0; tools.state.sieve.mass = 0; tools.state.water = tools.BUCKET_CAP * 0.6;
     toast('沙灘整平了，重新開始吧！', 2.5);
   });
@@ -353,6 +357,7 @@ function boot() {
     try { bytes = await gzip(fromB64(rec.data), true); } catch (e) { bytes = null; }
     if (bytes) { remember(); ok = sim.restore(world, bytes); if (!ok) hist.undo(); }   // 讀不出來的不留這一步
     if (!ok) { undoBtn.disabled = !hist.count; toast('這個存檔讀不出來…', 3); return; }
+    world.wave = null;
     rebuildAll();
     const st = tools.state, t = rec.tools, c = rec.cam;
     tools.setTool(st.tool);                      // 停掉正在播的動畫
@@ -407,6 +412,19 @@ function boot() {
   }
   $('btnPhoto').addEventListener('click', takePhoto);
   $('photoClose').addEventListener('click', () => photoEl.classList.remove('show'));
+
+  /* ---------- 海浪（見 D029）：按「叫浪來」來一道浪；浪還在的時候按鈕按不了 ---------- */
+  const waveBtn = $('btnWave');
+  let waveTold = false;
+  function callWave() {
+    if (world.wave) return;
+    remember();                                  // 浪沖壞了，按「上一步」拿得回來
+    sim.startWave(world, 5 + Math.random() * 2); // 海面漲 5～7 格：照地形算大約打到離海 18～28 格的地方
+    Sound.play('wave');
+    waveBtn.disabled = true;
+    if (!waveTold) { toast('浪來了！在靠海的濕沙上蓋城堡、挖護城河，看擋不擋得住', 4.5); waveTold = true; }
+  }
+  waveBtn.addEventListener('click', callWave);
   /* 說明卡：一開始就打開 */
   const card = $('card');
   card.querySelectorAll('[data-icon]').forEach(img => { img.src = tools.icons[img.dataset.icon]; });
@@ -453,6 +471,11 @@ function boot() {
     ptr.toolScale = Math.max(0.55, Math.min(1.15, cam.r / 170));      // 工具跟著相機遠近縮放
     tools.update(dt, ptr);
     props.update(dt);
+    const seaLv = sim.waveLevel(world);
+    look.setSeaLevel(seaLv);
+    if (seaLv > look.wetUpTo + 0.1) look.setWetUpTo(seaLv);   // 網格外的沙也照浪打到的高度變濕（D029）
+    if (waveBtn.disabled && !world.wave) waveBtn.disabled = false;
+    crabs.update(dt, { level: seaLv, threat: ptr.down && ptr.hit && ptr.hit.inGrid ? ptr.hit : null });
     Sound.loop(tools.state.flow);
     ptr.pressed = false;
     updateBadges();
@@ -480,7 +503,7 @@ function boot() {
   const v = new THREE.Vector3();
   window.__sand = {
     version: VERSION, world, sim, tools, camera, stats, scene, renderer, cam,
-    pickTool, pickMold, pickDeco, hist, undo, props,
+    pickTool, pickMold, pickDeco, hist, undo, props, crabs, look,
     /* 相機轉到某個角度、看網格的某一點（探針、截圖用） */
     setCam(theta, phi, r, tx, tz) {
       cam.goal.theta = theta; cam.goal.phi = phi; cam.goal.r = r;

@@ -96,7 +96,7 @@
   .cam button{width:52px;height:52px;border:3px solid #fff;border-radius:50%;background:var(--panel);box-shadow:var(--soft);font-size:24px}
   .cam button:active{transform:scale(.92)}
 
-  /* 左下角的大按鈕：上一步（見 D026） */
+  /* 左下角的大按鈕：叫浪來（見 D029）、上一步（見 D026） */
   .left{position:fixed;left:16px;bottom:30px;display:flex;flex-direction:column;gap:10px;align-items:flex-start}
   @media (max-width:1180px){ .left{bottom:160px} }
   .big{border:3px solid #fff;background:var(--panel);box-shadow:var(--soft);border-radius:22px;padding:8px 18px 8px 14px;font-size:18px;
@@ -170,6 +170,7 @@
 <div id="toolbar" class="toolbar"></div>
 
 <div class="left">
+  <button id="btnWave" class="big" title="叫一道浪打上來"><b>🌊</b>叫浪來</button>
   <button id="btnUndo" class="big" title="上一步（Ctrl+Z）"><b>↶</b>上一步</button>
 </div>
 
@@ -192,7 +193,7 @@
       <div class="row"><img data-icon="hose" alt=""><div><b>水管</b>按住噴水，水用不完</div></div>
       <div class="row"><img data-icon="deco" alt=""><div><b>小東西</b>插小旗子、擺貝殼、海星、小石頭</div></div>
     </div>
-    <div class="tip">小祕訣：乾乾的沙一挖就塌，<b>濕濕的沙</b>才堆得高、挖得出隧道！弄壞了按左下角「上一步」。</div>
+    <div class="tip">小祕訣：乾乾的沙一挖就塌，<b>濕濕的沙</b>才堆得高、挖得出隧道！<br>按左下角「🌊 叫浪來」看城堡擋不擋得住浪；弄壞了按「上一步」。</div>
     <div class="keys">W A S D 移動・Q E 轉方向（滑鼠右鍵拖曳也可以）・滾輪拉近拉遠・數字鍵 1～8 換工具・Ctrl+Z 上一步</div>
     <button id="start">開始玩！</button>
   </div>
@@ -226,6 +227,7 @@
 <script src="src/look.js"></script>
 <script src="src/tools.js"></script>
 <script src="src/props.js"></script>
+<script src="src/crabs.js"></script>
 <script src="src/sound.js"></script>
 <script src="src/main.js"></script>
 </body>

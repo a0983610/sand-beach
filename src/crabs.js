@@ -1,0 +1,178 @@
+/* ============================================================
+   crabs.js — 小螃蟹（見 開發筆記 D030）
+   classic script，掛在 window.Crabs；要在 tools.js 之後載（用 Tools.kit 的 Q 版描邊）。不改格子。
+   - 在沙灘上橫著走；爬不上比自己高一截的地方，所以會繞過沙堡、城牆。
+   - 挖了洞，離得最近的那隻跑去躲在洞底（身體埋進沙裡、只露眼睛），過一陣子跳出來。
+   - 工具在旁邊用（按著滑鼠）會跑開；浪來了往岸上跑。
+   ============================================================ */
+(function () {
+'use strict';
+
+const COUNT = 3;
+const WALK = 7, RUN = 16;          // 走、跑多快（格／秒）
+const CLIMB = 1.6;                 // 一步最多往上爬多高（格）；往下不限
+const SCALE = 1.15;
+const SEE_HOLE = 45;               // 多遠的洞會跑去躲
+const SCARE = 9;                   // 工具多近會嚇跑
+
+function makeCrab() {
+  const K = Tools.kit;
+  const red = K.plastic(0xff6b4a, 0.45), leg = K.plastic(0xff9466, 0.5), white = K.plastic(0xffffff, 0.3);
+  const black = new THREE.MeshStandardMaterial({ color: 0x2b1a10, roughness: 0.25 });
+  const g = new THREE.Group(), body = new THREE.Group();
+  g.add(body);
+  const shell = K.part(new THREE.SphereGeometry(2.1, 24, 14), red); shell.scale.set(1.3, 0.62, 1); shell.position.y = 1.6;
+  body.add(shell);
+  // 眼睛：兩根柄上兩顆白眼珠，黑眼珠朝前（+Z）
+  for (const s of [-1, 1]) {
+    const stalk = K.part(new THREE.CylinderGeometry(0.18, 0.22, 1.3, 8), red, K.OUT_THIN); stalk.position.set(s * 0.75, 2.6, 1.15);
+    const ball = K.part(new THREE.SphereGeometry(0.5, 14, 10), white, K.OUT_THIN); ball.position.set(s * 0.75, 3.35, 1.2);
+    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.24, 10, 8), black); pupil.position.set(s * 0.75, 3.42, 1.62);
+    body.add(stalk, ball, pupil);
+  }
+  // 兩隻大鉗子
+  const claws = [];
+  for (const s of [-1, 1]) {
+    const arm = new THREE.Group(); arm.position.set(s * 2.2, 1.5, 1.0); body.add(arm);
+    const upper = K.part(new THREE.CapsuleGeometry(0.32, 1.0, 4, 8), red, K.OUT_THIN); upper.rotation.z = s * 1.1; upper.position.set(s * 0.4, 0.1, 0.2);
+    const pinch = K.part(new THREE.SphereGeometry(0.85, 14, 10), red, K.OUT_THIN); pinch.scale.set(0.8, 0.9, 1.15); pinch.position.set(s * 0.9, 0.5, 0.8);
+    arm.add(upper, pinch); claws.push({ arm, s });
+  }
+  // 腳：一邊三隻，往外斜下去
+  const legs = [], legGeo = new THREE.CapsuleGeometry(0.2, 1.5, 4, 8);
+  for (const s of [-1, 1]) for (let k = 0; k < 3; k++) {
+    const hip = new THREE.Group(); hip.position.set(s * 2.0, 1.25, 0.5 - k * 0.8); body.add(hip);
+    const l = K.part(legGeo, leg, K.OUT_THIN); l.rotation.z = s * (Math.PI / 2 - 0.85); l.position.set(s * 0.75, -0.5, 0);
+    hip.add(l); legs.push({ hip, s, k });
+  }
+  g.scale.setScalar(SCALE);
+  g.userData = { body, legs, claws };
+  return g;
+}
+
+function create(ctx) {
+  const { scene, world, sim } = ctx;
+  const NX = world.NX, NZ = world.NZ, LO = 5, HIX = NX - 6, HIZ = NZ - 6;
+  const rnd = (a, b) => a + Math.random() * (b - a);
+  const clampX = x => Math.max(LO, Math.min(HIX, x)), clampZ = z => Math.max(LO, Math.min(HIZ, z));
+  /* 沙面高度：旁邊四柱內插（surfaceY 從上往下找，所以隧道頂也算沙面） */
+  function heightAt(x, z) {
+    const x0 = Math.floor(x), z0 = Math.floor(z), fx = x - x0, fz = z - z0;
+    const h = (a, b) => sim.surfaceY(world, Math.max(0, Math.min(NX - 1, a)), Math.max(0, Math.min(NZ - 1, b)));
+    return (h(x0, z0) * (1 - fx) + h(x0 + 1, z0) * fx) * (1 - fz) + (h(x0, z0 + 1) * (1 - fx) + h(x0 + 1, z0 + 1) * fx) * fz;
+  }
+  const crabs = [];
+  for (let k = 0; k < COUNT; k++) {
+    const obj = makeCrab();
+    obj.traverse(o => { if (o.isMesh) o.castShadow = true; });
+    scene.add(obj);
+    const x = 20 + k * 40 + rnd(-8, 8), z = rnd(98, 116);
+    crabs.push({ obj, x, z, y: heightAt(x, z), yaw: rnd(-1, 1), state: 'idle', t: rnd(0.5, 2), tx: x, tz: z,
+                 phase: rnd(0, 6), sink: 0, hop: null, hole: null });
+  }
+
+  function goTo(c, state, tx, tz) { c.state = state; c.tx = clampX(tx); c.tz = clampZ(tz); }
+  function wander(c) {
+    const a = rnd(0, Math.PI * 2), r = rnd(8, 22);
+    goTo(c, 'walk', c.x + Math.cos(a) * r, c.z + Math.sin(a) * r);
+  }
+  /* 跳出洞：往隨便一個方向跳 7～10 格，不管多高 */
+  function popOut(c) {
+    const a = rnd(0, Math.PI * 2), r = rnd(7, 10);
+    const tx = clampX(c.x + Math.cos(a) * r), tz = clampZ(c.z + Math.sin(a) * r);
+    c.hop = { t: 0, dur: 0.6, x0: c.x, z0: c.z, y0: c.y, tx, tz };
+    c.state = 'hop'; c.hole = null;
+  }
+
+  /* 挖了一個洞（網格座標）：最近、沒在忙的那隻跑去躲 */
+  function noteHole(x, y, z) {
+    let best = null, bd = SEE_HOLE;
+    for (const c of crabs) {
+      if (c.state === 'hide' || c.state === 'hop' || c.state === 'flee' || c.state === 'toHole' || c.state === 'detour') continue;
+      const d = Math.hypot(c.x - x, c.z - z);
+      if (d < bd) { bd = d; best = c; }
+    }
+    if (best) { goTo(best, 'toHole', x, z); best.hole = { x, z, tries: 0 }; }
+    return best;
+  }
+
+  function update(dt, info) {
+    info = info || {};
+    const waveUp = info.level != null && info.level > world.seaY + 0.8;
+    for (const c of crabs) {
+      c.t -= dt;
+      // 浪來了：往岸上跑（躲在洞裡的也跳出來跑）
+      if (waveUp && c.state !== 'flee' && c.state !== 'hop' && c.z > 60) {
+        if (c.state === 'hide') { popOut(c); }
+        else { goTo(c, 'flee', c.x + rnd(-10, 10), c.z - rnd(30, 45)); c.hole = null; }
+      }
+      // 工具在旁邊用：往反方向跑
+      const th = info.threat;
+      if (th && c.state !== 'flee' && c.state !== 'hide' && c.state !== 'hop') {
+        const dx = c.x - th.x, dz = c.z - th.z, d = Math.hypot(dx, dz);
+        if (d < SCARE) { goTo(c, 'flee', c.x + dx / (d || 1) * 18, c.z + dz / (d || 1) * 18); c.hole = null; }
+      }
+      let moving = false;
+      if (c.state === 'idle') {
+        if (c.t <= 0) wander(c);
+      } else if (c.state === 'hide') {
+        c.sink = Math.min(1.4, c.sink + dt * 2);        // 慢慢埋進沙裡，只露眼睛
+        if (c.t <= 0) popOut(c);
+      } else if (c.state === 'hop') {
+        const h = c.hop;
+        h.t += dt;
+        const k = Math.min(1, h.t / h.dur);
+        c.x = h.x0 + (h.tx - h.x0) * k; c.z = h.z0 + (h.tz - h.z0) * k;
+        const ground = heightAt(c.x, c.z);
+        c.y = Math.max(ground, h.y0 + (heightAt(h.tx, h.tz) - h.y0) * k + Math.sin(k * Math.PI) * 5);
+        c.sink = Math.max(0, c.sink - dt * 4);
+        moving = true;
+        if (k >= 1) { c.hop = null; c.state = 'idle'; c.t = rnd(0.5, 1.5); }
+      } else {
+        // walk、toHole、detour（去洞的路上繞過擋路的東西）、flee：橫著走到目標
+        const dx = c.tx - c.x, dz = c.tz - c.z, d = Math.hypot(dx, dz);
+        if (d < 0.8) {
+          if (c.state === 'toHole') { c.state = 'hide'; c.t = rnd(4, 7); }
+          else if (c.state === 'detour' && c.hole) goTo(c, 'toHole', c.hole.x, c.hole.z);
+          else { c.state = 'idle'; c.t = rnd(1, 3); }
+        } else {
+          const ux = dx / d, uz = dz / d;
+          // 身體轉到側面對著要走的方向（往左走或往右走，挑轉比較少的）
+          const yawR = Math.atan2(-uz, ux), yawL = Math.atan2(uz, -ux);
+          const dR = Math.atan2(Math.sin(yawR - c.yaw), Math.cos(yawR - c.yaw)), dL = Math.atan2(Math.sin(yawL - c.yaw), Math.cos(yawL - c.yaw));
+          const turn = Math.abs(dR) < Math.abs(dL) ? dR : dL;
+          c.yaw += Math.max(-dt * 5, Math.min(dt * 5, turn));
+          const sp = (c.state === 'flee' ? RUN : WALK) * dt, s = Math.min(sp, d);
+          const nx = clampX(c.x + ux * s), nz = clampZ(c.z + uz * s);
+          const nh = heightAt(nx, nz);
+          if (nh - c.y > CLIMB) {
+            // 太高爬不上去：要去躲洞的先往旁邊繞 6～10 格再試（最多繞 4 次），其他的換個方向走
+            if (c.hole && c.hole.tries < 4) {
+              c.hole.tries++;
+              const side = Math.random() < 0.5 ? 1 : -1, r = rnd(6, 10);
+              goTo(c, 'detour', c.x - uz * side * r - ux * 2, c.z + ux * side * r - uz * 2);
+            } else { c.hole = null; wander(c); }
+          } else { c.x = nx; c.z = nz; moving = true; }
+        }
+      }
+      if (c.state !== 'hop') {
+        const ground = heightAt(c.x, c.z);
+        c.y += (ground - c.y) * Math.min(1, dt * 14);
+        if (c.state !== 'hide') c.sink = Math.max(0, c.sink - dt * 3);
+      }
+      // 樣子：腳一前一後擺、身體一上一下、鉗子開合
+      c.phase += dt * (moving ? (c.state === 'flee' ? 26 : 16) : 3);
+      const ud = c.obj.userData;
+      for (const l of ud.legs) l.hip.rotation.x = moving ? Math.sin(c.phase + l.k * 2.1 + (l.s > 0 ? Math.PI : 0)) * 0.55 : 0;
+      for (const cl of ud.claws) cl.arm.rotation.x = Math.sin(c.phase * (moving ? 0.5 : 1.6) + (cl.s > 0 ? 1 : 0)) * (moving ? 0.15 : 0.3) - 0.1;
+      ud.body.position.y = moving ? Math.abs(Math.sin(c.phase)) * 0.25 : 0;
+      c.obj.position.set(c.x - NX / 2, c.y - c.sink, c.z - NZ / 2);
+      c.obj.rotation.y = c.yaw;
+    }
+  }
+
+  return { update, noteHole, heightAt, get items() { return crabs; } };
+}
+
+window.Crabs = { create };
+})();

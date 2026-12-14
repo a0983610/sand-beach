@@ -369,6 +369,74 @@ for (const id of Object.keys(sim.MOLDS)) {
               ' ms；挖一鏟＋流 30 步記下來 ' + (bytes1 / 1024).toFixed(0) + ' KB');
 }
 
+/* M17 海浪（D029）：靠海壓一座城堡塔、一道城牆，挖一個沒擋的坑、一個用實心濕沙圍起來的坑，來一道浪（海面漲 6 格）。
+   浪要打到岸上、退得掉；沒擋的坑留著水、圍起來的坑進的水少很多；城堡被打掉一些但還站著；沒蓋東西的沙灘沒被沖低；沙量不變。
+   對照：沒有浪，在城堡旁邊倒一大堆水，城堡一點都不少（平常的水不沖沙） */
+{
+  const w = sim.createWorld();
+  sim.initBeach(w);
+  const sY = (x, z) => sim.surfaceY(w, x, z);
+  const foot = (cx, cz, r) => {
+    let s = 0;
+    for (let z = cz - r; z <= cz + r; z++) for (let x = cx - r; x <= cx + r; x++) {
+      if ((x - cx) ** 2 + (z - cz) ** 2 > r * r) continue;
+      const b = sim.baseH(w, x, z);
+      for (let y = 0; y < w.NY; y++) if (y > b + 0.5) s += w.D[idx(w, x, y, z)];
+    }
+    return s / 255;
+  };
+  const water = (cx, cz, r) => boxSum(w, w.A, cx - r, cx + r, 0, w.NY - 1, cz - r, cz + r) / 255;
+  sim.stamp(w, 'tower', 40, sY(40, 112) + 0.5, 112, 0);
+  sim.stamp(w, 'wall', 88, sY(88, 114) + 0.5, 114, 0);
+  const openHole = [110, 106], ringHole = [64, 106];
+  // 圍起來的坑：一圈 5 格厚、頂到 y 21 的濕又實的沙（比浪高），中間挖一個坑（3 格厚的會被浪打穿：一道浪打掉城牆一半）
+  for (let z = ringHole[1] - 9; z <= ringHole[1] + 9; z++) for (let x = ringHole[0] - 9; x <= ringHole[0] + 9; x++) {
+    if (Math.max(Math.abs(x - ringHole[0]), Math.abs(z - ringHole[1])) < 5) continue;
+    for (let y = 0; y <= 21; y++) { const i = idx(w, x, y, z); if (w.D[i] < 255) { w.D[i] = 255; w.W[i] = 235; w.F[i] = 235; w.S[i] = 255; } }
+  }
+  sim.touchBox(w, ringHole[0] - 9, 0, ringHole[1] - 9, ringHole[0] + 9, 22, ringHole[1] + 9);
+  for (const h of [openHole, ringHole]) sim.dig(w, h[0], sY(h[0], h[1]), h[1], 0, -1, 0, 3);
+  settle(w, 3000);
+  const keep = [];
+  const far = (x, z) => [[40, 112], [88, 114], openHole, ringHole].every(p => Math.abs(x - p[0]) > 12 || Math.abs(z - p[1]) > 12);
+  for (let z = 90; z < w.NZ; z++) for (let x = 0; x < w.NX; x++) if (far(x, z)) keep.push([x, z, sY(x, z)]);
+  const tower0 = foot(40, 112, 7), wall0 = foot(88, 114, 6), sand0 = sim.totals(w).sand;
+  sim.startWave(w, 6);
+  let reach = 999, peak = 0, steps = 0, openMax = 0, ringMax = 0, maxLv = 0;
+  while (w.wave && steps < 2000) {
+    sim.step(w); steps++;
+    maxLv = Math.max(maxLv, sim.waveLevel(w));
+    if (steps % 20 === 0) {
+      for (let z = 0; z < w.NZ; z++) { const y = Math.floor(sY(20, z) + 1); if (w.A[idx(w, 20, y, z)] + w.A[idx(w, 20, y - 1, z)] >= 80) { reach = Math.min(reach, z); break; } }
+      peak = Math.max(peak, sim.totals(w).water);
+      openMax = Math.max(openMax, water(openHole[0], openHole[1], 3)); ringMax = Math.max(ringMax, water(ringHole[0], ringHole[1], 3));
+    }
+  }
+  for (let k = 0; k < 300; k++) sim.step(w);
+  const end = sim.totals(w);
+  // 沙灘本身不會被沖低（打下來的沙會落在旁邊，所以只看有沒有變低）
+  let moved = 0; for (const [x, z, h] of keep) moved = Math.max(moved, h - sY(x, z));
+  const tower1 = foot(40, 112, 7), wall1 = foot(88, 114, 6), openEnd = water(openHole[0], openHole[1], 3);
+  ok('M17', '浪：海面漲到 seaY＋6、照時間退掉（' + steps + ' 步）', Math.abs(maxLv - w.seaY - 6) < 0.01 && !w.wave && steps === sim.WAVE.rise + sim.WAVE.hold + sim.WAVE.fall + sim.WAVE.tail + 1, '最高 ' + maxLv.toFixed(2));
+  // 海面 18 照地形算打到 baseH < 18 的地方（z 約 104），網格裡要真的有水到那裡
+  ok('M17', '水打到岸上：沒蓋東西的地方（x 20）水到 z 106 以內', reach <= 106, 'z ' + reach);
+  ok('M17', '退得掉：浪過了 300 步，水剩最多時的一成以下', end.water < peak * 0.1, (end.water / 255).toFixed(0) + ' / ' + (peak / 255).toFixed(0) + ' 格');
+  // 圍起來的也會滲一點：泡水的沙牆會往外滑，滑的時候水跟沙換位置（D017 的 moveSand），水就慢慢滲進去
+  ok('M17', '沒擋的坑留著水；用沙圍起來的坑進的水不到沒擋的一半', openEnd > 5 && ringMax < openMax * 0.5, '沒擋的坑最多 ' + openMax.toFixed(1) + '、最後 ' + openEnd.toFixed(1) + ' 格；圍起來的最多 ' + ringMax.toFixed(1));
+  ok('M17', '城堡塔被打掉一些（3% 以上）但還站著（60% 以上）、城牆被打掉 15% 以上', tower1 < tower0 * 0.97 && tower1 > tower0 * 0.6 && wall1 < wall0 * 0.85,
+     '塔 ' + (tower1 / tower0 * 100).toFixed(1) + '%、牆 ' + (wall1 / wall0 * 100).toFixed(1) + '%（打下來 ' + (w.surged / 255).toFixed(0) + ' 格）');
+  ok('M17', '沒蓋東西的沙灘（' + keep.length + ' 柱）沒被沖低（0.05 格以內）；總沙量不變', moved < 0.05 && end.sand === sand0, '最多低了 ' + moved.toFixed(3) + '、沙量差 ' + (end.sand - sand0));
+  // 對照：沒有浪，城堡旁邊倒一大堆水
+  const w2 = sim.createWorld();
+  sim.initBeach(w2);
+  sim.stamp(w2, 'tower', 40, sim.surfaceY(w2, 40, 112) + 0.5, 112, 0);
+  settle(w2, 3000);
+  const t2a = boxSum(w2, w2.D, 30, 50, 0, w2.NY - 1, 102, 122);
+  for (let k = 0; k < 60; k++) { sim.pour(w2, 40, sim.surfaceY(w2, 40, 121), 121, 255 * 20); sim.step(w2); }
+  for (let k = 0; k < 300; k++) sim.step(w2);
+  ok('M17', '對照：沒有浪時在城堡旁邊倒 1200 格的水，城堡一點都不少（平常的水不沖沙）', boxSum(w2, w2.D, 30, 50, 0, w2.NY - 1, 102, 122) === t2a && w2.surged === 0);
+}
+
 /* G1 平地的網格：頂點都在沙面（base）上、法線朝上 */
 {
   const w = flatWorld(0, 0);

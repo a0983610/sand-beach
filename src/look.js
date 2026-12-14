@@ -1,5 +1,5 @@
 /* ============================================================
-   look.js — 場景的樣子：光、天空、雲、海、場外的沙灘、裝飾（見 開發筆記 D019）
+   look.js — 場景的樣子：光、天空、雲、海、場外的沙灘、裝飾（見 開發筆記 D019；浪來時海面漲 D029）
    classic script，掛在 window.Look。座標：網格 (gx, gy, gz) → 世界 (gx - NX/2, gy, gz - NZ/2)
    ============================================================ */
 (function () {
@@ -128,6 +128,8 @@ function build(renderer, scene, world, sim) {
 
   /* 場外的沙灘：同一支地形公式，網格範圍裡壓低一點藏在可玩的沙面底下 */
   const sandMat = sandMaterial();
+  const coast = [];               // 浪打得到的那些點（靠海的斜坡上、地形低於海平面＋10）：浪來過就跟網格裡一樣變濕（見 D029）
+  let groundGeo = null;
   {
     const SP = 4, EXT = 640, n = EXT * 2 / SP + 1;
     const pos = new Float32Array(n * n * 3), nrm = new Float32Array(n * n * 3), col = new Float32Array(n * n * 3), wet = new Float32Array(n * n);
@@ -148,6 +150,7 @@ function build(renderer, scene, world, sim) {
       SandMesher.sandColor(tmp, 0, Math.min(1, wt + under), 0.5, 1 - under * 0.12, i, 0, j);
       col[o] = tmp[0]; col[o + 1] = tmp[1]; col[o + 2] = tmp[2];
       wet[j * n + i] = Math.min(1, wt + under);
+      if (gz > NZ - 40 && h < world.seaY + 10 && h >= world.seaY) coast.push({ k: j * n + i, i, j, h, wet: Math.min(1, wt + under) });
       if (deep) h -= 3; else if (inside) h -= 0.3;
       pos[o] = x; pos[o + 1] = h; pos[o + 2] = z;
     }
@@ -166,13 +169,31 @@ function build(renderer, scene, world, sim) {
     const ground = new THREE.Mesh(g, sandMat);
     ground.receiveShadow = true;
     scene.add(ground);
+    groundGeo = g;
+  }
+  /* 網格外的沙：地形低於 level 的點都變濕（level 很低＝回到一開始的樣子）。網格裡的沙由格子的濕度決定，這裡補網格外的 */
+  const tmpC = new Float32Array(3);
+  let wetUpTo = -1e9;
+  function setWetUpTo(level) {
+    if (level === wetUpTo) return;
+    wetUpTo = level;
+    const col = groundGeo.attributes.color.array, wet = groundGeo.attributes.aWet.array;
+    for (const p of coast) {
+      const v = p.h < level ? 1 : p.wet;
+      SandMesher.sandColor(tmpC, 0, v, 0.5, 1, p.i, 0, p.j);
+      col[p.k * 3] = tmpC[0]; col[p.k * 3 + 1] = tmpC[1]; col[p.k * 3 + 2] = tmpC[2];
+      wet[p.k] = v;
+    }
+    groundGeo.attributes.color.needsUpdate = true;
+    groundGeo.attributes.aWet.needsUpdate = true;
   }
 
   /* 海：顏色、透明度、浪花都看地形的深淺（GLSL 裡重算 baseH） */
   const sea = new THREE.Mesh(new THREE.PlaneGeometry(1800, 1800, 180, 180), new THREE.ShaderMaterial({
     transparent: true, depthWrite: false,
-    uniforms: { uTime, uSun: { value: sunDir }, uHor: { value: HORIZON }, uSea: { value: world.seaY },
-                uOff: { value: new THREE.Vector2(NX / 2, NZ / 2) },
+    uniforms: { uTime, uSun: { value: sunDir }, uHor: { value: HORIZON }, uSea: { value: world.seaY }, uSea0: { value: world.seaY },
+                uPool: { value: new THREE.Color(0x4fb8ee) },
+                uOff: { value: new THREE.Vector2(NX / 2, NZ / 2) }, uGrid: { value: new THREE.Vector2(NX, NZ) },
                 uShallow: { value: new THREE.Color(0x7fe6dc) }, uMid: { value: new THREE.Color(0x35c0d8) },
                 uDeep: { value: new THREE.Color(0x1f86c8) }, uSky: { value: new THREE.Color(0xc8ecff) } },
     vertexShader: 'uniform float uTime; varying vec3 vW; varying vec3 vN;\n' +
@@ -182,7 +203,7 @@ function build(renderer, scene, world, sim) {
       ' vN = normalize(vec3(-(0.011 * cos(wp.x * 0.05 + uTime * 1.1) + 0.012 * cos((wp.x + wp.z) * 0.15 + uTime * 2.2)), 1.0,' +
       ' -(0.0112 * cos(wp.z * 0.07 - uTime * 1.4) + 0.012 * cos((wp.x + wp.z) * 0.15 + uTime * 2.2))));\n' +
       ' vW = wp.xyz; gl_Position = projectionMatrix * viewMatrix * wp; }',
-    fragmentShader: 'uniform float uTime; uniform vec3 uSun; uniform vec3 uHor; uniform float uSea; uniform vec2 uOff;\n' +
+    fragmentShader: 'uniform float uTime; uniform vec3 uSun; uniform vec3 uHor; uniform float uSea; uniform float uSea0; uniform vec3 uPool; uniform vec2 uOff; uniform vec2 uGrid;\n' +
       'uniform vec3 uShallow; uniform vec3 uMid; uniform vec3 uDeep; uniform vec3 uSky;\n' +
       'varying vec3 vW; varying vec3 vN;\n' + baseHGlsl(world) + '\n' +
       'float hsh(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }\n' +
@@ -190,6 +211,8 @@ function build(renderer, scene, world, sim) {
       ' return mix(mix(hsh(i), hsh(i + vec2(1, 0)), f.x), mix(hsh(i + vec2(0, 1)), hsh(i + vec2(1, 1)), f.x), f.y); }\n' +
       'void main(){ float d = uSea - baseH(vW.xz + uOff);\n' +
       ' if (d < -0.4) discard;\n' +
+      // 浪漲上來時海面會蓋到網格裡面：網格裡的水由格子自己畫（被城牆擋住的地方才不會有水，見 D029）
+      ' vec2 gg = vW.xz + uOff; if (gg.x > 0.0 && gg.x < uGrid.x - 1.0 && gg.y > 0.0 && gg.y < uGrid.y - 1.0) discard;\n' +
       ' vec3 c = mix(uShallow, uMid, smoothstep(0.0, 3.0, d)); c = mix(c, uDeep, smoothstep(3.0, 14.0, d));\n' +
       ' vec3 V = normalize(cameraPosition - vW); vec3 N = normalize(vN + vec3(nse(vW.xz * 0.25 + uTime * 0.3) - 0.5, 0.0, nse(vW.zx * 0.25 - uTime * 0.25) - 0.5) * 0.12);\n' +
       ' float fr = pow(1.0 - max(dot(V, N), 0.0), 4.0);\n' +
@@ -200,6 +223,8 @@ function build(renderer, scene, world, sim) {
       ' float ring = smoothstep(0.08, 0.0, abs(d - (1.6 + wave))) * 0.7 * nse(vW.xz * 0.9 - uTime * 0.4);\n' +
       ' c = mix(c, vec3(1.0), clamp(foam + ring, 0.0, 1.0));\n' +
       ' float a = mix(0.42, 0.93, smoothstep(0.0, 5.0, d)); a = max(a, clamp(foam + ring, 0.0, 1.0)); a *= smoothstep(-0.4, 0.05, d);\n' +
+      // 浪漲上來的時候，網格外淺淺的那片海藍一點、不透明一點，跟網格裡的水接得上（見 D029）
+      ' float rise = smoothstep(0.3, 2.0, uSea - uSea0) * smoothstep(0.0, 0.5, d); c = mix(c, uPool, rise * 0.55); a = max(a, 0.8 * rise);\n' +
       ' float fogF = smoothstep(320.0, 900.0, length(cameraPosition - vW)); c = mix(c, uHor, fogF);\n' +
       ' gl_FragColor = vec4(c, a);\n' +
       ' #include <tonemapping_fragment>\n #include <colorspace_fragment>\n }',
@@ -214,6 +239,10 @@ function build(renderer, scene, world, sim) {
   return {
     uTime, sandMat, sun,
     waterMat: waterMaterial(uTime),
+    /* 浪來的時候海面跟著漲（見 D029）：網格外的海用這個高度畫，岸邊的浪花跟著往上走 */
+    setSeaLevel(h) { sea.position.y = h; sea.material.uniforms.uSea.value = h; },
+    get seaLevel() { return sea.position.y; },
+    setWetUpTo, get wetUpTo() { return wetUpTo; },
     update(t) {
       uTime.value = t;
       for (const c of clouds) {
