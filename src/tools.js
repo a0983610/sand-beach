@@ -1,5 +1,5 @@
 /* ============================================================
-   tools.js — 玩沙工具：Q 版的樣子、動畫、粒子，按下去叫 sim.js 改格子（見 開發筆記 D015、D018、D019、D020）
+   tools.js — 玩沙工具：Q 版的樣子、動畫、粒子，按下去叫 sim.js 改格子（見 開發筆記 D015、D018、D019、D020；小東西 D027）
    classic script，掛在 window.Tools。工具的座標系：+Y 朝上（握把）、-Y 是尖端、+Z 朝玩家
    ============================================================ */
 (function () {
@@ -315,14 +315,16 @@ function create(ctx) {
     { id: 'hose', obj: models.hose, view: new THREE.Vector3(1, 0.3, 0.45) },
   ];
   for (const id of Object.keys(molds)) iconItems.push({ id: 'mold-' + id, obj: molds[id], view: new THREE.Vector3(0.5, 0.75, 1) });
+  for (const id of Object.keys(Props.KINDS)) iconItems.push({ id: 'deco-' + id, obj: Props.makeModel(id, 0), view: new THREE.Vector3(0.35, id === 'flag' ? 0.35 : 1.1, 1) });
   models.shovel.userData.load.visible = true; models.sieve.userData.load.visible = true;
   const icons = renderIcons(iconItems);
   models.shovel.userData.load.visible = false; models.sieve.userData.load.visible = false;
   icons.mold = icons['mold-tower'];
+  icons.deco = icons['deco-flag'];
 
   /* 每個工具外面包一層「手」：位置、朝向由這層決定，動畫改裡面那層 */
   const holders = {};
-  for (const id of ['shovel', 'hand', 'bucket', 'mold', 'rake', 'sieve', 'hose']) {
+  for (const id of ['shovel', 'hand', 'bucket', 'mold', 'rake', 'sieve', 'hose', 'deco']) {
     const h = new THREE.Group(); h.visible = false; scene.add(h); holders[id] = h;
     if (models[id]) { h.add(models[id]); h.scale.setScalar(TS); }
   }
@@ -354,6 +356,7 @@ function create(ctx) {
     anim: null,                 // 正在播的動畫 { kind, t, dur, hit, ... }
     patCool: 0, bob: 0,
     lastHit: null,
+    deco: 'flag', decoColor: 0, decoSpin: 0,   // 小東西：放哪一種、下一個什麼顏色、轉多少（見 D027）
     flow: null,                 // 這一幀在一直響的聲音：'water'／'rake'／'sift'（見 D025）
     rakeT: 0,                   // 耙子剛耙過多久還算「在耙」（滑鼠停住就不響）
     stroke: false,              // 這次按住已經記過「上一步」了（見 D026）
@@ -399,6 +402,17 @@ function create(ctx) {
     ghost.geometry = moldGeo[id];
   }
   setMold('tower');
+  /* 小東西：手上拿的那一個（換種類、換顏色就重做一個） */
+  let decoModel = null;
+  function setDeco(id) {
+    if (id) st.deco = id;
+    if (decoModel) holders.deco.remove(decoModel);
+    decoModel = Props.makeModel(st.deco, st.decoColor);
+    holders.deco.add(decoModel);
+  }
+  setDeco('flag');
+  const UP = new THREE.Vector3(0, 1, 0), qA = new THREE.Quaternion(), qB = new THREE.Quaternion();
+  const decoYaw = fwd => Math.atan2(fwd.x, fwd.z) + st.decoSpin;
 
   /* ---------- 每一幀 ----------
      ptr: { hit（沙；網格座標）, hitW（含水、海）, down, pressed, released, fwd（水平朝玩家的方向）, camPos } */
@@ -427,7 +441,7 @@ function create(ctx) {
     holder.visible = true;
     // 工具跟著相機遠近縮放：拉近時不會大到擋住沙堡（模具、耙子不縮，要跟壓出來的沙、耙出來的溝一樣大）
     const ks = ptr.toolScale || 1;
-    if (tool !== 'mold' && tool !== 'rake') holder.scale.setScalar(TS * ks);
+    if (tool !== 'mold' && tool !== 'rake' && tool !== 'deco') holder.scale.setScalar(TS * ks);
     toWorld(v1, hit.x, hit.y, hit.z);
     const n = v2.set(hit.nx, hit.ny, hit.nz);
     const fwd = ptr.fwd;
@@ -558,6 +572,26 @@ function create(ctx) {
         for (let k = 0; k < 3; k++) sim.pour(world, hit.x + (Math.random() - 0.5) * 3, hit.y, hit.z + (Math.random() - 0.5) * 3, amt);
         if (Math.random() < 0.7) sandParts.emit(v1.x, v1.y + 0.8, v1.z, 3, waterColor, 8, 8, 40, 3);
       } else arc.visible = false;
+    } else if (tool === 'deco') {
+      // 指到已經放好的小東西：點一下拿起來；指到沙：手上的小東西在上面晃，點一下放下去（見 D027）
+      const pk = ptr.prop;
+      ring.visible = false;
+      if (pk) {
+        holder.visible = false;
+        ring.visible = true; placeRing(vA.copy(pk.obj.position), v3.set(0, 1, 0), 3.2);
+        if (ptr.pressed) {
+          begin(true);
+          ctx.props.remove(pk);
+          sparkles.emit(vA.x, vA.y + 1.5, vA.z, 8, 0xfff3b0, 4, 4, 0, 3);
+          ctx.onAction && ctx.onAction('pick', null);
+        }
+        return hint('點一下，把它拿起來');
+      }
+      const nn = Props.KINDS[st.deco].upright ? v3.set(0, 1, 0) : n;
+      const yaw = decoYaw(fwd);
+      holder.quaternion.copy(qA.setFromUnitVectors(UP, nn)).multiply(qB.setFromAxisAngle(UP, yaw));
+      holder.position.copy(v1).addScaledVector(nn, 2.5 + bob);
+      if (ptr.pressed && usable) st.anim = { kind: 'place', t: 0, dur: 0.22, hit, p: v1.clone(), n: nn.clone(), yaw, done: false };
     }
     hint();
   }
@@ -670,6 +704,23 @@ function create(ctx) {
         sandParts.emit(a.p.x, a.p.y + 1, a.p.z, 30, r.wet > 150 ? wetSandColor : sandColor, 9, 12, 45, 4);
         ctx.onAction && ctx.onAction('scoop', r);
       }
+    } else if (a.kind === 'place') {
+      // 小東西往下放，碰到沙就留在那裡
+      holders.deco.position.copy(a.p).addScaledVector(a.n, 2.5 * (1 - easeIn(k)));
+      if (!a.done && k >= 1) {
+        a.done = true;
+        const full = ctx.props.count >= ctx.props.MAX;
+        if (!full) begin(true);
+        const p = full ? null : ctx.props.add(st.deco, a.hit.x, a.hit.y, a.hit.z, a.n.x, a.n.y, a.n.z, a.yaw, st.decoColor);
+        if (p) {
+          sparkles.emit(a.p.x, a.p.y + 1.5, a.p.z, 10, 0xfff3b0, 4, 5, 0, 3);
+          // 下一個換個顏色、轉個角度
+          st.decoColor = (st.decoColor + 1 + ((Math.random() * 2) | 0)) % Props.KINDS[st.deco].colors.length;
+          st.decoSpin = (Math.random() - 0.5) * 1.2;
+          setDeco();
+        }
+        ctx.onAction && ctx.onAction('deco', { ok: !!p });
+      }
     } else if (a.kind === 'stamp') {
       const holder = holders.mold, m = molds[st.mold];
       ghost.visible = false;
@@ -704,10 +755,12 @@ function create(ctx) {
     }
   }
 
-  function hint() {
+  function hint(over) {
     const t = st.tool;
     let s;
-    if (t === 'shovel') s = st.load.mass ? '鏟子裡有沙！再點一下倒出來（濕濕的沙堆得比較高喔）' : '點一下沙子，挖一鏟起來';
+    if (over) s = over;
+    else if (t === 'deco') s = '點沙灘放一個「' + Props.KINDS[st.deco].name + '」；點放好的小東西可以拿起來';
+    else if (t === 'shovel') s = st.load.mass ? '鏟子裡有沙！再點一下倒出來（濕濕的沙堆得比較高喔）' : '點一下沙子，挖一鏟起來';
     else if (t === 'hand') s = '按住滑過去，把沙拍平、拍實';
     else if (t === 'bucket') s = st.water > 1 ? '按住倒水；點海水或水窪可以裝水' : '水桶空了，點一下海水把它裝滿';
     else if (t === 'rake') s = '按住拖過去，耙出一條一條的線（濕濕的沙耙得比較清楚）';
@@ -717,13 +770,22 @@ function create(ctx) {
     ctx.onHint && ctx.onHint(s);
   }
 
+  /* 拍照用：先把工具、圈圈、預覽、水柱藏起來畫一張，畫完照原樣放回去（不停動畫，見 D028） */
+  function hideWhile(fn) {
+    const objs = [...Object.values(holders), ghost, ring, stream, arc];
+    const was = objs.map(o => o.visible);
+    objs.forEach(o => { o.visible = false; });
+    try { fn(); } finally { objs.forEach((o, k) => { o.visible = was[k]; }); }
+  }
+
   return {
-    icons, setTool, setMold, update,
+    icons, setTool, setMold, setDeco, update, hideWhile,
     get state() { return st; },
     turnMold() { st.moldTurn += Math.PI / 4; },
     BUCKET_CAP,
   };
 }
 
-window.Tools = { create };
+/* Q 版的做法給小東西、小螃蟹共用（props.js、crabs.js） */
+window.Tools = { create, kit: { part, plastic, OUT, OUT_THIN } };
 })();

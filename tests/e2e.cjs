@@ -363,12 +363,60 @@ async function main() {
     const fpU6 = await finger();
     ok('E17', '整平之後按上一步：沙灘回來', fpU5 !== fpU0 && fpU6 === fpU0);
 
+    /* ---------- E18 小東西（D027）：插一支小旗子、放一個貝殼；挖掉旗子底下的沙，旗子掉到洞底；點貝殼拿起來，按上一步又回來 ---------- */
+    console.log('E18 小東西');
+    await page.click('#toolbar .tbtn[data-tool="deco"]');
+    await page.click('#decos .mbtn[data-deco="flag"]');
+    await clickAt(46, 76);
+    await page.click('#decos .mbtn[data-deco="shell"]');
+    await clickAt(54, 76);
+    const pr0 = await page.evaluate(() => ({ list: __sand.props.list(), surf: __sand.sim.surfaceY(__sand.world, 46, 76) }));
+    const flag0 = pr0.list.find(p => p.k === 'flag');
+    ok('E18', '點沙灘：插了一支小旗子、放了一個貝殼，旗子在沙面上', pr0.list.length === 2 && flag0 && pr0.list.some(p => p.k === 'shell') &&
+       Math.abs(flag0.y - pr0.surf) < 1, pr0.list.map(p => p.k + '@' + p.x.toFixed(0) + ',' + p.y.toFixed(1) + ',' + p.z.toFixed(0)).join(' ') + '（沙面 ' + pr0.surf.toFixed(1) + '）');
+    await page.click('#toolbar .tbtn[data-tool="shovel"]');
+    await clickAt(46, 76);
+    await page.waitForFunction(() => !__sand.props.items.some(p => p.falling), null, { timeout: 10000 }).catch(() => {});
+    await page.waitForTimeout(600);
+    const flag1 = await page.evaluate(() => { const p = __sand.props.items.find(q => q.kind === 'flag'); return { y: p.y, falling: p.falling, below: __sand.sim.sandAt(__sand.world, p.x, p.y - 0.7, p.z) }; });
+    ok('E18', '挖掉旗子底下的沙：旗子掉下去，停在洞底的沙上', flag1.y < flag0.y - 1.5 && !flag1.falling && flag1.below >= 128, 'y ' + flag0.y.toFixed(1) + ' → ' + flag1.y.toFixed(1));
+    await page.click('#toolbar .tbtn[data-tool="deco"]');
+    const shellAt = await page.evaluate(() => { const p = __sand.props.items.find(q => q.kind === 'shell'); return __sand.screenOf(p.x, p.y + 0.8, p.z); });
+    await page.mouse.move(shellAt.x, shellAt.y); await page.waitForTimeout(250);
+    await page.mouse.down(); await page.waitForTimeout(60); await page.mouse.up(); await page.waitForTimeout(250);
+    const pr2 = await page.evaluate(() => __sand.props.list().map(p => p.k).join());
+    await page.keyboard.press('Control+z'); await page.waitForTimeout(200);
+    const pr3 = await page.evaluate(() => __sand.props.list().map(p => p.k).join());
+    ok('E18', '點貝殼：拿起來；按上一步：貝殼回來', pr2 === 'flag' && pr3.split(',').sort().join() === 'flag,shell', pr2 + ' → ' + pr3);
+
+    /* ---------- E19 拍照（D028）：按「拍照」跳出照片（PNG，看得到天空和沙）、可以存成「沙灘照片-日期-時間.png」，有喀嚓聲 ---------- */
+    console.log('E19 拍照');
+    const shots0 = await page.evaluate(() => Sound.played.photo || 0);
+    await page.click('#btnPhoto');
+    await page.waitForSelector('#photo.show', { timeout: 5000 });
+    const ph = await page.evaluate(async () => {
+      const img = document.getElementById('photoImg'), a = document.getElementById('photoSave');
+      await img.decode();
+      const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight;
+      const x = c.getContext('2d'); x.drawImage(img, 0, 0);
+      const at = (fx, fy) => Array.from(x.getImageData(Math.floor(c.width * fx), Math.floor(c.height * fy), 1, 1).data);
+      return { png: img.src.startsWith('data:image/png'), w: img.naturalWidth, h: img.naturalHeight, top: at(0.5, 0.05), mid: at(0.5, 0.55),
+               dl: a.download, same: a.href === img.src, shots: Sound.played.photo };
+    });
+    ok('E19', '照片是整個畫面的 PNG：上面偏藍、中間是沙', ph.png && ph.w >= 1280 && ph.top[2] > ph.top[0] + 20 && ph.mid[0] > ph.mid[2] + 20,
+       ph.w + '×' + ph.h + '、上 ' + ph.top.slice(0, 3).join(',') + '、中 ' + ph.mid.slice(0, 3).join(','));
+    ok('E19', '「存到電腦」存成 沙灘照片-日期-時間.png，喀嚓響一聲', /^沙灘照片-\d{8}-\d{6}\.png$/.test(ph.dl) && ph.same && ph.shots === shots0 + 1, ph.dl);
+    await page.click('#photoClose');
+    ok('E19', '按「好了」關掉照片', await page.evaluate(() => !document.getElementById('photo').classList.contains('show')));
+
     /* ---------- E14 存檔：存在第 1 格 → 整平 → 拿出來，每一格跟存的時候一樣；重新開頁面還在；已經存過的格子要按兩次才蓋掉（D021） ---------- */
     if (run('E14', '存檔')) {
       await page.click('#toolbar .tbtn[data-tool="shovel"]');
       await clickAt(60, 50);                                   // 挖一鏟（鏟子裡有沙，也要存）
       await asleep();
       const fpSaved = await finger();
+      const propsNow = () => page.evaluate(() => JSON.stringify(__sand.props.list()));
+      const propsSaved = await propsNow();                     // E18 放的小東西也要存（D027）
       const openSaves = async () => { await page.click('#btnSave'); await page.waitForSelector('.slot[data-slot="1"]'); };
       await openSaves();
       const empty1 = await page.evaluate(() => !document.querySelector('.slot[data-slot="1"] img'));
@@ -387,6 +435,8 @@ async function main() {
       await loadSlot1();
       const fpLoaded = await finger();
       ok('E14', '整平之後按「拿出來玩」：沙、濕度、壓實、支撐、水、鏟子裡的沙都跟存的時候一樣', fpReset !== fpSaved && fpLoaded === fpSaved, '存 ' + fpSaved + '、整平 ' + fpReset + '、拿出來 ' + fpLoaded);
+      const propsLoaded = await propsNow();
+      ok('E14', '擺在沙灘上的小東西也一起拿出來', propsSaved.length > 10 && propsLoaded === propsSaved, propsSaved.length > 10 ? JSON.parse(propsSaved).length + ' 個' : '存的時候沒有小東西');
       await page.reload();
       await page.waitForFunction(() => window.__sand && window.__sand.ready, null, { timeout: 60000 });
       await page.click('#start');

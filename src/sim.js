@@ -852,6 +852,7 @@ const api = {
   dig, massNear, dump, press, pour, takeWater, stamp, MOLDS,
   rake, RAKE, sprinkle,
   raycast, totals, awakeCount, snapshot, restore, createHistory,
+  sandAt: (w, x, y, z) => tri(w, x, y, z, sampleD),     // 任一點的沙量（內插，128 以上算在沙裡面；小東西判斷撐不撐得住用）
 };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 else root.SandSim = api;

@@ -124,9 +124,18 @@
   .card .row b{display:block;font-size:16px}
   .card .tip{background:#e3f5ff;border-radius:16px;padding:8px 12px;margin:6px 0 10px;font-size:15px}
   .card .keys{font-size:13px;opacity:.75;margin-bottom:12px}
-  .card #start,.card #savesClose{border:none;border-radius:999px;padding:10px 34px;font-size:20px;color:#fff;background:linear-gradient(#ffc44d,#ff9f43);
-    box-shadow:0 5px 0 #d9792a;transition:transform .15s}
-  .card #start:hover,.card #savesClose:hover{transform:translateY(-2px)}
+  .card #start,.card #savesClose,.card .go{border:none;border-radius:999px;padding:10px 34px;font-size:20px;color:#fff;background:linear-gradient(#ffc44d,#ff9f43);
+    box-shadow:0 5px 0 #d9792a;transition:transform .15s;text-decoration:none;display:inline-block}
+  .card #start:hover,.card #savesClose:hover,.card .go:hover{transform:translateY(-2px)}
+  .card .go.blue{background:linear-gradient(#7fd8ff,#2f9be8);box-shadow:0 5px 0 #1f78c0}
+
+  /* 拍照（見 D028）：閃一下，再給看照片 */
+  .flash{position:fixed;inset:0;background:#fff;opacity:0;pointer-events:none}
+  .flash.go{animation:flash .5s ease-out}
+  @keyframes flash{from{opacity:.9}to{opacity:0}}
+  .card.photo{width:min(780px,94vw)}
+  .card.photo img{display:block;width:100%;max-height:62vh;object-fit:contain;background:#bfe6fa;border-radius:16px;margin:12px 0 18px;border:4px solid #fff;box-shadow:0 4px 14px rgba(40,90,130,.2)}
+  .card .btns{display:flex;gap:14px;justify-content:center}
 
   /* 存檔：三格，每格一張縮圖 */
   .card.saves{width:min(620px,94vw)}
@@ -148,6 +157,7 @@
 <div class="side">
   <button id="btnMute" class="round" title="關掉聲音">🔊</button>
   <button id="btnHelp" class="round" title="怎麼玩">?</button>
+  <button id="btnPhoto" class="pill" title="拍一張照片">📷 拍照</button>
   <button id="btnSave" class="pill">存檔</button>
   <button id="btnReset" class="pill">整平沙灘</button>
 </div>
@@ -156,6 +166,7 @@
 <div id="toast" class="toast"></div>
 <div id="hint" class="hint"></div>
 <div id="molds" class="molds"></div>
+<div id="decos" class="molds"></div>
 <div id="toolbar" class="toolbar"></div>
 
 <div class="left">
@@ -179,9 +190,10 @@
       <div class="row"><img data-icon="rake" alt=""><div><b>耙子</b>按住拖過去，耙出一條一條的線</div></div>
       <div class="row"><img data-icon="sieve" alt=""><div><b>篩子</b>舀一篩沙，按住搖一搖灑下來</div></div>
       <div class="row"><img data-icon="hose" alt=""><div><b>水管</b>按住噴水，水用不完</div></div>
+      <div class="row"><img data-icon="deco" alt=""><div><b>小東西</b>插小旗子、擺貝殼、海星、小石頭</div></div>
     </div>
-    <div class="tip">小祕訣：乾乾的沙一挖就塌，<b>濕濕的沙</b>才堆得高、挖得出隧道！</div>
-    <div class="keys">W A S D 移動・Q E 轉方向（滑鼠右鍵拖曳也可以）・滾輪拉近拉遠・數字鍵 1～7 換工具・Ctrl+Z 上一步</div>
+    <div class="tip">小祕訣：乾乾的沙一挖就塌，<b>濕濕的沙</b>才堆得高、挖得出隧道！弄壞了按左下角「上一步」。</div>
+    <div class="keys">W A S D 移動・Q E 轉方向（滑鼠右鍵拖曳也可以）・滾輪拉近拉遠・數字鍵 1～8 換工具・Ctrl+Z 上一步</div>
     <button id="start">開始玩！</button>
   </div>
 </div>
@@ -195,6 +207,15 @@
   </div>
 </div>
 
+<div id="photo" class="card-wrap">
+  <div class="card photo">
+    <h1>拍好了！</h1>
+    <img id="photoImg" alt="剛剛拍的沙灘">
+    <div class="btns"><a id="photoSave" class="go blue">存到電腦</a><button id="photoClose" class="go">好了</button></div>
+  </div>
+</div>
+<div id="flash" class="flash"></div>
+
 <div id="ver" class="ver"></div>
 <div id="debug" hidden></div>
 <div id="err" hidden></div>
@@ -204,6 +225,7 @@
 <script src="src/mesher.js"></script>
 <script src="src/look.js"></script>
 <script src="src/tools.js"></script>
+<script src="src/props.js"></script>
 <script src="src/sound.js"></script>
 <script src="src/main.js"></script>
 </body>
