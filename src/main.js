@@ -1,11 +1,11 @@
 /* ============================================================
-   main.js — 開場、主迴圈、相機、滑鼠鍵盤、畫面上的按鈕、存檔（見 開發筆記 D018、D019、D020、D021、D022）
+   main.js — 開場、主迴圈、相機、滑鼠鍵盤、畫面上的按鈕、存檔、上一步、音效接線（見 開發筆記 D018～D022、D025、D026）
    classic script：three、sim、mesher、look、tools 都已經掛在 window 上
    ============================================================ */
 (function () {
 'use strict';
 
-const VERSION = '0.2.2';         // 版本號只放這裡，每次 commit 都跳（見 開發筆記 D012）
+const VERSION = '0.3.0';        // 版本號只放這裡，每次 commit 都跳（見 開發筆記 D012）
 const SIM_HZ = 90;               // 模擬一秒跑幾步（沙一步最多掉一格）
 const MESH_BUDGET_MS = 7;        // 一幀最多花多久重建網格
 
@@ -147,6 +147,9 @@ function boot() {
      1.2 秒後洞被塌下來的沙填回四成五以上，就教一下要先弄濕。平地往下挖的不算（往下挖本來就會滑一點下來） */
   let clock = 0, lastCollapseToast = -99, tunnelCheck = null;
   function onAction(kind, r) {
+    // 音效（見 D025）：挖到沙才沙沙響，濕沙比較悶
+    if (kind === 'dig' || kind === 'scoop') { if (r && r.mass > 0) Sound.play(kind, { wet: r.wet > 150 }); }
+    else Sound.play(kind);
     if (kind !== 'dig' || !r) return;
     if (r.mass === 0) { toast('這裡挖不到沙喔'); return; }
     const overhang = sim.massNear(world, r.cx, r.cy + r.r + 0.8, r.cz, 1.2) > 255 * 2;   // 緊貼洞頂上面有沒有沙
@@ -162,7 +165,37 @@ function boot() {
     }
   }
 
-  const tools = Tools.create({ scene, world, sim, look, onHint, onAction });
+  const tools = Tools.create({ scene, world, sim, look, onHint, onAction, onBegin: () => remember() });
+
+  /* ---------- 上一步（見 D026）：每次要改沙灘之前記一次，Ctrl+Z 或「上一步」退回去 ---------- */
+  const hist = sim.createHistory(world);
+  const undoBtn = $('btnUndo');
+  function extraNow() {
+    const st = tools.state;
+    return { water: st.water, load: { mass: st.load.mass, wet: st.load.wet }, sieve: { mass: st.sieve.mass, wet: st.sieve.wet } };
+  }
+  function remember() { hist.mark(extraNow()); undoBtn.disabled = false; }
+  function undo() {
+    if (!hist.count) { toast('沒有上一步了', 1.5); return; }
+    const st = tools.state;
+    tools.setTool(st.tool);                      // 停掉正在播的動畫
+    const e = hist.undo();
+    st.water = e.water;
+    st.load.mass = e.load.mass; st.load.wet = e.load.wet;
+    st.sieve.mass = e.sieve.mass; st.sieve.wet = e.sieve.wet;
+    undoBtn.disabled = !hist.count;
+    Sound.play('undo');
+  }
+  undoBtn.addEventListener('click', undo);
+  undoBtn.disabled = true;
+
+  /* ---------- 音效（見 D025）：第一次按滑鼠、鍵盤才能開聲音；右上角可以關 ---------- */
+  addEventListener('pointerdown', Sound.unlock, true);
+  addEventListener('keydown', Sound.unlock, true);
+  const muteBtn = $('btnMute');
+  const showMute = () => { muteBtn.textContent = Sound.muted ? '🔇' : '🔊'; muteBtn.title = Sound.muted ? '打開聲音' : '關掉聲音'; };
+  muteBtn.addEventListener('click', () => { Sound.setMuted(!Sound.muted); showMute(); });
+  showMute();
   const TOOL_LIST = [['shovel', '小鏟子', '1'], ['hand', '小手', '2'], ['bucket', '小水桶', '3'], ['mold', '模具', '4'],
                      ['rake', '耙子', '5'], ['sieve', '篩子', '6'], ['hose', '水管', '7']];
   const bar = $('toolbar');
@@ -194,6 +227,7 @@ function boot() {
   moldBar.appendChild(turnBtn);
 
   function pickTool(id) {
+    if (id !== tools.state.tool) Sound.play('click');
     tools.setTool(id);
     for (const k in toolBtn) toolBtn[k].classList.toggle('on', k === id);
     moldBar.classList.toggle('show', id === 'mold');
@@ -220,6 +254,7 @@ function boot() {
   addEventListener('keyup', e => { keys[e.code] = false; });
   addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
   addEventListener('keydown', e => {
+    if (e.code === 'KeyZ' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); if (!e.repeat) undo(); return; }
     if (MOVE_KEYS.includes(e.code) && !e.ctrlKey && !e.altKey && !e.metaKey) { keys[e.code] = true; return; }
     if (e.repeat && !/Arrow/.test(e.key)) return;
     const t = TOOL_LIST.find(x => x[2] === e.key);
@@ -239,6 +274,7 @@ function boot() {
   $('cfNo').addEventListener('click', () => { $('confirm').hidden = true; });
   $('cfYes').addEventListener('click', () => {
     $('confirm').hidden = true;
+    remember();                                  // 不小心整平了，按「上一步」拿得回來
     sim.initBeach(world);
     rebuildAll();
     tools.state.load.mass = 0; tools.state.sieve.mass = 0; tools.state.water = tools.BUCKET_CAP * 0.6;
@@ -285,9 +321,10 @@ function boot() {
   async function loadSlot(n) {
     const rec = readSlot(n);
     if (!rec) return;
-    let ok = false;
-    try { ok = sim.restore(world, await gzip(fromB64(rec.data), true)); } catch (e) { ok = false; }
-    if (!ok) { toast('這個存檔讀不出來…', 3); return; }
+    let ok = false, bytes = null;
+    try { bytes = await gzip(fromB64(rec.data), true); } catch (e) { bytes = null; }
+    if (bytes) { remember(); ok = sim.restore(world, bytes); if (!ok) hist.undo(); }   // 讀不出來的不留這一步
+    if (!ok) { undoBtn.disabled = !hist.count; toast('這個存檔讀不出來…', 3); return; }
     rebuildAll();
     const st = tools.state, t = rec.tools, c = rec.cam;
     tools.setTool(st.tool);                      // 停掉正在播的動畫
@@ -370,6 +407,7 @@ function boot() {
     castPointer();
     ptr.toolScale = Math.max(0.55, Math.min(1.15, cam.r / 170));      // 工具跟著相機遠近縮放
     tools.update(dt, ptr);
+    Sound.loop(tools.state.flow);
     ptr.pressed = false;
     updateBadges();
     look.update(clock);
@@ -396,7 +434,7 @@ function boot() {
   const v = new THREE.Vector3();
   window.__sand = {
     version: VERSION, world, sim, tools, camera, stats, scene, renderer, cam,
-    pickTool, pickMold,
+    pickTool, pickMold, hist, undo,
     /* 相機轉到某個角度、看網格的某一點（探針、截圖用） */
     setCam(theta, phi, r, tx, tz) {
       cam.goal.theta = theta; cam.goal.phi = phi; cam.goal.r = r;

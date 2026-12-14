@@ -306,16 +306,68 @@ async function main() {
     await page.evaluate(() => __sand.setCam(Math.PI + 0.35, 0.98, 178, 64, 68));   // 放回開場的位置，後面才點得到
     await page.waitForTimeout(800);
 
+    /* 共用：整張格子（D、W、F、S、A）＋鏟子裡的沙算一個指紋，比「一格不差」 */
+    const finger = () => page.evaluate(() => {
+      const w = __sand.world; let h = 2166136261;
+      for (const a of [w.D, w.W, w.F, w.S, w.A]) for (let i = 0; i < a.length; i++) h = Math.imul(h ^ a[i], 16777619);
+      return (h >>> 0) + '/' + __sand.tools.state.load.mass;
+    });
+
+    /* ---------- E16 音效（D025）：每一種聲音離線畫出來都有聲音；前面挖、倒、壓模具、裝水、拍、噴水都有叫到；右上角可以關、再開 ---------- */
+    console.log('E16 音效');
+    const snd = await page.evaluate(async () => {
+      const out = { state: Sound.state, silent: [] };
+      for (const name of Sound.names) {
+        const oac = new OfflineAudioContext(1, 44100 * 4.5, 44100);
+        Sound.voice(name, oac, oac.destination, 0.01);
+        const d = (await oac.startRendering()).getChannelData(0);
+        let peak = 0; for (let i = 0; i < d.length; i++) peak = Math.max(peak, Math.abs(d[i]));
+        if (!(peak > 0.02)) out.silent.push(name + ' ' + peak.toFixed(4));
+      }
+      out.played = Object.assign({}, Sound.played);
+      out.n = Sound.names.length;
+      return out;
+    });
+    ok('E16', '按過滑鼠之後聲音開著', snd.state === 'running' || snd.state === 'suspended', snd.state);
+    ok('E16', snd.n + ' 種聲音，每一種離線畫出來都有聲音', snd.n >= 10 && snd.silent.length === 0, snd.silent.join('、'));
+    const wantSnd = ['dig', 'dump', 'stamp', 'fill', 'pat', 'loop:water'];
+    ok('E16', '前面用工具時有叫到聲音（' + wantSnd.join('、') + '）', wantSnd.every(k => snd.played[k] > 0), JSON.stringify(snd.played));
+    await page.click('#btnMute'); await page.waitForTimeout(400);
+    const off = await page.evaluate(() => ({ m: Sound.muted, lv: Sound.level, ls: localStorage.getItem('sand-beach.mute'), txt: document.getElementById('btnMute').textContent }));
+    await page.click('#btnMute'); await page.waitForTimeout(400);
+    const on = await page.evaluate(() => ({ m: Sound.muted, lv: Sound.level }));
+    ok('E16', '按 🔊 關掉（音量 0、記在瀏覽器裡），再按打開', off.m && off.lv < 0.01 && off.ls === '1' && off.txt === '🔇' && !on.m && on.lv > 0.3,
+       '關 ' + off.lv.toFixed(3) + '、開 ' + on.lv.toFixed(3));
+
+    /* ---------- E17 上一步（D026）：挖一鏟後按 Ctrl+Z、按「上一步」，格子和鏟子回到挖之前；整平之後按上一步，沙灘回來 ---------- */
+    console.log('E17 上一步');
+    await page.click('#toolbar .tbtn[data-tool="shovel"]');
+    await asleep();
+    const fpU0 = await finger();
+    await clickAt(70, 50);
+    await asleep();
+    const fpU1 = await finger();
+    await page.keyboard.press('Control+z'); await page.waitForTimeout(200);
+    const fpU2 = await finger();
+    ok('E17', '挖一鏟後按 Ctrl+Z：格子、鏟子回到挖之前', fpU1 !== fpU0 && fpU2 === fpU0, fpU0 + ' → ' + fpU1 + ' → ' + fpU2);
+    await clickAt(70, 50);
+    await clickAt(50, 44);                                   // 挖、倒：兩步
+    await page.click('#btnUndo'); await page.waitForTimeout(200);
+    const fpU3 = await finger();
+    await page.click('#btnUndo'); await page.waitForTimeout(200);
+    const fpU4 = await finger();
+    ok('E17', '挖、倒之後按兩次「上一步」：先回到倒之前（鏟子裡有沙）、再回到挖之前', /\/[1-9]/.test(fpU3) && fpU4 === fpU0, fpU3 + ' → ' + fpU4);
+    await page.click('#btnReset'); await page.click('#cfYes'); await page.waitForTimeout(200);
+    const fpU5 = await finger();
+    await page.keyboard.press('Control+z'); await page.waitForTimeout(200);
+    const fpU6 = await finger();
+    ok('E17', '整平之後按上一步：沙灘回來', fpU5 !== fpU0 && fpU6 === fpU0);
+
     /* ---------- E14 存檔：存在第 1 格 → 整平 → 拿出來，每一格跟存的時候一樣；重新開頁面還在；已經存過的格子要按兩次才蓋掉（D021） ---------- */
     if (run('E14', '存檔')) {
       await page.click('#toolbar .tbtn[data-tool="shovel"]');
       await clickAt(60, 50);                                   // 挖一鏟（鏟子裡有沙，也要存）
       await asleep();
-      const finger = () => page.evaluate(() => {
-        const w = __sand.world; let h = 2166136261;
-        for (const a of [w.D, w.W, w.F, w.S, w.A]) for (let i = 0; i < a.length; i++) h = Math.imul(h ^ a[i], 16777619);
-        return (h >>> 0) + '/' + __sand.tools.state.load.mass;
-      });
       const fpSaved = await finger();
       const openSaves = async () => { await page.click('#btnSave'); await page.waitForSelector('.slot[data-slot="1"]'); };
       await openSaves();

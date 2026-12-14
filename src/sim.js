@@ -770,12 +770,88 @@ function restore(w, b) {
   return true;
 }
 
+/* ---------- 上一步（見 開發筆記 D026）----------
+   每次要改沙灘之前 mark() 記下「現在的樣子」，undo() 回到最近記的那一個（記的那一刻的格子一格不差，連還在流的水、醒著的區塊）。
+   不是每次都存整張（一張 3.9 MB）：手上只留一份最近記的整張 base，再往前的每一步只存「跟後一步不一樣的地方」。
+   比對用 4 個位元組一組（Uint32），D、W、F、S、A 五張一起看，一組有不一樣就把五張的這一組都記下來（一組 24 位元組）。
+   最多記 MAX 步、合起來不超過 MAX_BYTES（整平、讀檔那種整片都變的一步最多 4.7 MB），超過就丟最舊的。
+   extra：main 要一起記的東西（工具裡的沙和水、擺在沙灘上的小東西），原封不動還回去。 */
+function createHistory(w, opt) {
+  opt = opt || {};
+  const MAX = opt.max || 40, MAX_BYTES = opt.maxBytes || 64 * 1024 * 1024;
+  const names = ['D', 'W', 'F', 'S', 'A'];
+  const words = w.N >> 2;
+  if (w.N & 3) throw new Error('格子數要是 4 的倍數');
+  const live = names.map(k => new Uint32Array(w[k].buffer, w[k].byteOffset, words));
+  const baseBytes = names.map(() => new Uint8Array(w.N));
+  const base = baseBytes.map(b => new Uint32Array(b.buffer));
+  let baseAwake = null, baseExtra = null, has = false;
+  const recs = [];                 // recs[k]：把 base 往前推一步要改回去的地方
+  let bytes = 0;
+
+  function mark(extra) {
+    if (!has) {
+      for (let a = 0; a < 5; a++) baseBytes[a].set(w[names[a]]);
+      has = true;
+    } else {
+      // 先數有幾組不一樣，再一次配好陣列
+      let n = 0;
+      for (let k = 0; k < words; k++) {
+        if (live[0][k] !== base[0][k] || live[1][k] !== base[1][k] || live[2][k] !== base[2][k] || live[3][k] !== base[3][k] || live[4][k] !== base[4][k]) n++;
+      }
+      const at = new Uint32Array(n), old = new Uint32Array(n * 5);
+      let j = 0;
+      for (let k = 0; k < words && j < n; k++) {
+        if (live[0][k] !== base[0][k] || live[1][k] !== base[1][k] || live[2][k] !== base[2][k] || live[3][k] !== base[3][k] || live[4][k] !== base[4][k]) {
+          at[j] = k;
+          for (let a = 0; a < 5; a++) { old[j * 5 + a] = base[a][k]; base[a][k] = live[a][k]; }
+          j++;
+        }
+      }
+      recs.push({ at, old, awake: baseAwake, extra: baseExtra, size: n * 24 + 512 });
+      bytes += n * 24 + 512;
+      while (recs.length > MAX - 1 || (bytes > MAX_BYTES && recs.length)) bytes -= recs.shift().size;
+    }
+    baseAwake = w.awake.slice();
+    baseExtra = extra;
+  }
+
+  /* 回到最近記的那一步：只改跟現在不一樣的格子（標重建、叫醒），回傳那時候的 extra；沒得回就回 undefined */
+  function undo() {
+    if (!has) return undefined;
+    const NX = w.NX, L = w.L;
+    for (let k = 0; k < words; k++) {
+      if (live[0][k] === base[0][k] && live[1][k] === base[1][k] && live[2][k] === base[2][k] && live[3][k] === base[3][k] && live[4][k] === base[4][k]) continue;
+      for (let a = 0; a < 5; a++) live[a][k] = base[a][k];
+      const i = k << 2, y = (i / L) | 0, z = ((i - y * L) / NX) | 0, x = i - y * L - z * NX;
+      markCell(w, x, y, z); markCell(w, x, y, z, true);
+      markCell(w, x + 3, y, z); markCell(w, x + 3, y, z, true);   // 一組 4 格可能跨到下一個區塊
+    }
+    w.awake.set(baseAwake);
+    const extra = baseExtra;
+    const r = recs.pop();
+    if (r) {
+      for (let j = 0; j < r.at.length; j++) { const k = r.at[j]; for (let a = 0; a < 5; a++) base[a][k] = r.old[j * 5 + a]; }
+      baseAwake = r.awake; baseExtra = r.extra;
+      bytes -= r.size;
+    } else has = false;
+    return extra;
+  }
+
+  return {
+    mark, undo,
+    get count() { return has ? recs.length + 1 : 0; },
+    get bytes() { return bytes; },
+    clear() { recs.length = 0; bytes = 0; has = false; baseAwake = baseExtra = null; },
+  };
+}
+
 const api = {
   CH, createWorld, initBeach, step, baseH, colD, wetAt,
   sampleD, sampleW, sampleA, touchBox, surfaceY,
   dig, massNear, dump, press, pour, takeWater, stamp, MOLDS,
   rake, RAKE, sprinkle,
-  raycast, totals, awakeCount, snapshot, restore,
+  raycast, totals, awakeCount, snapshot, restore, createHistory,
 };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 else root.SandSim = api;

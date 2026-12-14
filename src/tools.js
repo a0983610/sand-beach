@@ -354,6 +354,9 @@ function create(ctx) {
     anim: null,                 // 正在播的動畫 { kind, t, dur, hit, ... }
     patCool: 0, bob: 0,
     lastHit: null,
+    flow: null,                 // 這一幀在一直響的聲音：'water'／'rake'／'sift'（見 D025）
+    rakeT: 0,                   // 耙子剛耙過多久還算「在耙」（滑鼠停住就不響）
+    stroke: false,              // 這次按住已經記過「上一步」了（見 D026）
   };
   const v1 = new THREE.Vector3(), v2 = new THREE.Vector3(), v3 = new THREE.Vector3(), vR = new THREE.Vector3(), vA = new THREE.Vector3();
   const Y = new THREE.Vector3(), Z = new THREE.Vector3(), X = new THREE.Vector3(), M4 = new THREE.Matrix4();
@@ -373,6 +376,14 @@ function create(ctx) {
   function moldYaw(fwd) {
     // 預設讓造型正面朝玩家，再加上玩家轉的角度
     return Math.atan2(fwd.x, fwd.z) + st.moldTurn;
+  }
+
+  /* 這一下要改沙灘了：先叫 main 記下現在的樣子，「上一步」才回得來（見 D026）。
+     點一下就做完的（挖、倒、壓模具…）每次都記；按住一直做的（拍、倒水、耙、灑）一次按住只記一次 */
+  function begin(each) {
+    if (st.stroke && !each) return;
+    st.stroke = true;
+    ctx.onBegin && ctx.onBegin();
   }
 
   function setTool(t) {
@@ -400,7 +411,9 @@ function create(ctx) {
     const hit = tool === 'bucket' || tool === 'hose' ? ptr.hitW : ptr.hit;
     const usable = hit && (hit.inGrid || (tool === 'bucket' && hit.kind === 'sea'));
     let msg = null;
-    if (!ptr.down) st.needRelease = false;
+    st.flow = null;
+    st.rakeT -= dt;
+    if (!ptr.down) { st.needRelease = false; st.stroke = false; }
 
     // 動畫中：照動畫走，不跟著滑鼠；這時候點的先記著，播完馬上接著做（小朋友會連點）
     if (st.anim) {
@@ -462,6 +475,8 @@ function create(ctx) {
       models.bucket.rotation.x += (tilt - models.bucket.rotation.x) * Math.min(1, dt * 10);
       setBucketLevel();
       if (pouring) {
+        begin(false);
+        st.flow = 'water';
         const amt = Math.min(st.water, POUR_PER_SEC * dt);
         const got = sim.pour(world, hit.x, hit.y, hit.z, amt);
         st.water -= got;
@@ -488,6 +503,8 @@ function create(ctx) {
         const dx = hit.x - st.rakeLast.x, dz = hit.z - st.rakeLast.z, len = Math.hypot(dx, dz);
         if (len > 12) st.rakeLast = { x: hit.x, z: hit.z };
         else if (len >= 0.7) {
+          begin(false);
+          st.rakeT = 0.15;
           const moved = sim.rake(world, st.rakeLast.x, st.rakeLast.z, hit.x, hit.z, hit.y);
           st.rakeDir.lerp(v3.set(dx / len, 0, dz / len), 0.5).normalize();
           st.rakeLast = { x: hit.x, z: hit.z };
@@ -495,6 +512,7 @@ function create(ctx) {
         }
       } else if (raking) st.rakeLast = { x: hit.x, z: hit.z };
       else { st.rakeLast = null; st.rakeDir.lerp(fwd, Math.min(1, dt * 4)).normalize(); }
+      if (raking && st.rakeT > 0) st.flow = 'rake';
       // 耙齒排成一橫，跟拖的方向垂直；握把往拖的方向斜（像拉著耙子走，沒在拖的時候朝玩家）
       const d = st.rakeDir;
       const up = v3.copy(n).multiplyScalar(0.8).addScaledVector(d, 0.6).normalize();
@@ -510,6 +528,8 @@ function create(ctx) {
       setSieveLoad();
       ring.visible = usable; placeRing(v1, v2.set(0, 1, 0), st.sieve.mass ? SIEVE_R : SIEVE_DIG_R);
       if (shaking) {
+        begin(false);
+        st.flow = 'sift';
         const got = sim.sprinkle(world, hit.x, hit.z, Math.min(st.sieve.mass, SIFT_PER_SEC * dt), st.sieve.wet, SIEVE_R);
         st.sieve.mass -= got;
         if (st.sieve.mass < 1) st.sieve.mass = 0;
@@ -528,6 +548,8 @@ function create(ctx) {
       const C = arcCurve.v1.copy(P).add(v1).multiplyScalar(0.5); C.y += 5 * ks;
       orient(holder, vR.copy(P).sub(C), fwd);
       if (spraying) {
+        begin(false);
+        st.flow = 'water';
         arcCurve.v0.copy(P); arcCurve.v2.copy(v1);
         arc.geometry.dispose();
         arc.geometry = new THREE.TubeGeometry(arcCurve, 20, 0.5 * ks, 8, false);
@@ -584,6 +606,7 @@ function create(ctx) {
       sh.rotation.x = k < 0.45 ? 0.25 * (k / 0.45) : 0.25 - 0.95 * easeOut((k - 0.45) / 0.55);
       if (!a.done && k >= 0.45) {
         a.done = true;
+        begin(true);
         const r = sim.dig(world, a.hit.x, a.hit.y, a.hit.z, a.dir.x, a.dir.y, a.dir.z, SHOVEL_R);
         if (r.mass > 0) { st.load.mass = r.mass; st.load.wet = r.wet; }
         sh.userData.load.visible = r.mass > 0;
@@ -599,6 +622,7 @@ function create(ctx) {
       sh.position.set(0, tip * 1.5, tip * 1.2);
       if (!a.done && k >= 0.5) {
         a.done = true;
+        begin(true);
         const put = sim.dump(world, a.hit.x, a.hit.y, a.hit.z, st.load.mass, st.load.wet);
         sandParts.emit(a.p.x, a.p.y + 4, a.p.z, 46, st.load.wet > 150 ? wetSandColor : sandColor, 6, 2, 50, 4);
         ctx.onAction && ctx.onAction('dump', { mass: put });
@@ -613,6 +637,7 @@ function create(ctx) {
       hd.rotation.x = 0.15 - s * 0.12;
       if (!a.done && k >= 0.5) {
         a.done = true;
+        begin(false);
         sim.press(world, a.hit.x, a.hit.y, a.hit.z, a.n.x, a.n.y, a.n.z, 4.4, 0.8);
         sandParts.emit(a.p.x, a.p.y + 0.5, a.p.z, 8, sandColor, 9, 4, 40, 6);
         ctx.onAction && ctx.onAction('pat', null);
@@ -626,7 +651,7 @@ function create(ctx) {
       if (!a.done && k >= 0.5) {
         a.done = true;
         if (a.from === 'sea') st.water = BUCKET_CAP;
-        else st.water += sim.takeWater(world, a.hit.x, a.hit.y, a.hit.z, 4, BUCKET_CAP - st.water);
+        else { begin(true); st.water += sim.takeWater(world, a.hit.x, a.hit.y, a.hit.z, 4, BUCKET_CAP - st.water); }
         sandParts.emit(a.p.x, a.p.y + 0.5, a.p.z, 36, waterColor, 12, 16, 45, 3);
         ctx.onAction && ctx.onAction('fill', null);
       }
@@ -638,6 +663,7 @@ function create(ctx) {
       models.sieve.rotation.x = -0.35 * dip;
       if (!a.done && k >= 0.5) {
         a.done = true;
+        begin(true);
         const r = sim.dig(world, a.hit.x, a.hit.y, a.hit.z, a.dir.x, a.dir.y, a.dir.z, SIEVE_DIG_R);
         if (r.mass > 0) { st.sieve.mass = r.mass; st.sieve.wet = r.wet; st.needRelease = true; }
         setSieveLoad();
@@ -654,6 +680,7 @@ function create(ctx) {
       } else {
         if (!a.done) {
           a.done = true;
+          begin(true);
           const added = sim.stamp(world, st.mold, a.hit.x, a.hit.y, a.hit.z, a.yaw);
           sandParts.emit(a.p.x, a.p.y, a.p.z, 50, wetSandColor, 13, 6, 40, 12);
           ctx.onAction && ctx.onAction('stamp', { added, mold: st.mold });

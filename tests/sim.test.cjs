@@ -321,6 +321,54 @@ for (const id of Object.keys(sim.MOLDS)) {
      !sim.restore(w3, bad) && Buffer.compare(Buffer.from(w3.D), Buffer.from(keepD3)) === 0);
 }
 
+/* M16 上一步（D026）：記兩次、各做一些事，undo 一次回到第二次記的那一刻、再一次回到第一次；每一格（含醒著的區塊）都一樣，extra 原封不動還回來 */
+{
+  const fp = w => {
+    let h = 2166136261;
+    for (const a of [w.D, w.W, w.F, w.S, w.A, w.awake]) for (let i = 0; i < a.length; i++) h = Math.imul(h ^ a[i], 16777619);
+    return h >>> 0;
+  };
+  const w = sim.createWorld();
+  sim.initBeach(w);
+  const hist = sim.createHistory(w);
+  let t = process.hrtime.bigint();
+  hist.mark({ n: 1 });
+  const markFirstMs = Number(process.hrtime.bigint() - t) / 1e6;
+  const fp0 = fp(w), sand0 = sim.totals(w).sand;
+  const r = sim.dig(w, 64, 20.5, 60, 0, -1, 0, 4.5);
+  for (let k = 0; k < 30; k++) sim.step(w);
+  t = process.hrtime.bigint();
+  hist.mark({ n: 2 });
+  const markMs = Number(process.hrtime.bigint() - t) / 1e6;
+  const fp1 = fp(w), bytes1 = hist.bytes;
+  sim.dump(w, 50, 21, 50, r.mass, r.wet);
+  sim.pour(w, 70, 21, 70, 255 * 30);
+  for (let k = 0; k < 30; k++) sim.step(w);              // 還在流、還在塌
+  const fp2 = fp(w);
+  w.dirty.fill(0); w.wdirty.fill(0);
+  t = process.hrtime.bigint();
+  const e1 = hist.undo();
+  const undoMs = Number(process.hrtime.bigint() - t) / 1e6;
+  const fpU1 = fp(w), dirtyN = w.dirty.reduce((s, v) => s + v, 0);
+  const e2 = hist.undo();
+  const fpU2 = fp(w);
+  const e3 = hist.undo();
+  ok('M16', '上一步：回到第二次記的那一刻（每一格、醒著的區塊都一樣）', fp2 !== fp1 && fpU1 === fp1 && e1 && e1.n === 2, fp2 + ' → ' + fpU1 + '（記的是 ' + fp1 + '）');
+  ok('M16', '再上一步：回到第一次記的那一刻，沙量回到原本；再按就沒得回', fpU2 === fp0 && e2 && e2.n === 1 && e3 === undefined && hist.count === 0 && sim.totals(w).sand === sand0);
+  ok('M16', '只標改到的區塊要重建（不是整片）', dirtyN > 0 && dirtyN < w.dirty.length, dirtyN + ' / ' + w.dirty.length + ' 個區塊');
+  // 最多記幾步：超過的丟最舊的，留下的照樣回得去
+  const w2 = sim.createWorld({ nx: 32, ny: 16, nz: 32, flat: true, base: 6 });
+  sim.initBeach(w2);
+  const h2 = sim.createHistory(w2, { max: 3 });
+  const fps = [];
+  for (let k = 0; k < 5; k++) { h2.mark({ k }); fps.push(fp(w2)); sim.dig(w2, 8 + k * 4, 6, 16, 0, -1, 0, 2); }
+  const back = [];
+  for (let k = 0; k < 4; k++) { const e = h2.undo(); back.push(e ? e.k : 'x'); if (e) ok('M16', '只留 3 步：退回第 ' + e.k + ' 步一格不差', fp(w2) === fps[e.k]); }
+  ok('M16', '只留最近 3 步（2、3、4），第 4 次按沒得回', back.join() === '4,3,2,x', back.join());
+  console.log('  · 上一步：第一次記 ' + markFirstMs.toFixed(1) + ' ms、之後每次記 ' + markMs.toFixed(1) + ' ms、退一步 ' + undoMs.toFixed(1) +
+              ' ms；挖一鏟＋流 30 步記下來 ' + (bytes1 / 1024).toFixed(0) + ' KB');
+}
+
 /* G1 平地的網格：頂點都在沙面（base）上、法線朝上 */
 {
   const w = flatWorld(0, 0);
