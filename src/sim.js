@@ -1,0 +1,644 @@
+/* ============================================================
+   sim.js — 沙與水的模擬核心：不碰 three、不碰畫面（見 開發筆記 D007、D016、D017）
+   瀏覽器：classic script，掛在 window.SandSim；node：module.exports（tests/sim.test.cjs 用）
+
+   世界是一張 3D 網格（預設 128×48×128，y 朝上），每一格存：
+     D  沙量 0～255（表面是 128 那條等值面，見 mesher.js）
+     W  濕度 0～255
+     F  壓實 0～255
+     S  支撐 0～255（255＝一路疊到地面；懸空的格子靠旁邊的濕沙撐，越遠越小，0 就掉下來）
+     A  水量 0～255（只能佔沒被沙佔掉的空間：A ≤ 255 - D）
+   排法 i = (y*NZ + z)*NX + x，所以往下一格是 i - NX*NZ。
+   只算「醒著」的 16³ 區塊：有東西在動才醒，靜下來幾步就睡（見 D016）。
+   ============================================================ */
+(function (root) {
+'use strict';
+
+const CH = 16;              // 區塊邊長：醒睡、重建網格都以它為單位
+const AWAKE_STEPS = 12;     // 一個區塊靜下來幾步之後才睡
+
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+function createWorld(opt) {
+  opt = opt || {};
+  const NX = opt.nx || 128, NY = opt.ny || 48, NZ = opt.nz || 128;
+  if (NX % CH || NY % CH || NZ % CH) throw new Error('網格邊長要是 ' + CH + ' 的倍數');
+  const N = NX * NY * NZ;
+  const CX = NX / CH, CY = NY / CH, CZ = NZ / CH;
+  return {
+    NX, NY, NZ, N, L: NX * NZ, CH, CX, CY, CZ,
+    D: new Uint8Array(N), W: new Uint8Array(N), F: new Uint8Array(N),
+    S: new Uint8Array(N), A: new Uint8Array(N),
+    awake: new Uint8Array(CX * CY * CZ),
+    dirty: new Uint8Array(CX * CY * CZ),      // 沙的網格要重建
+    wdirty: new Uint8Array(CX * CY * CZ),     // 水的網格要重建
+    base: opt.base != null ? opt.base : 20,   // 內陸沙面的高度
+    seaY: opt.seaY != null ? opt.seaY : 12,   // 海平面＝地下水位
+    flat: !!opt.flat,                         // 測試用：平地、沒有起伏和往海的斜坡
+    springs: opt.springs !== false,           // 挖到海平面以下會不會滲水
+    absorb: opt.absorb !== false,             // 水會不會被沙吸走（測水量守恆時關掉）
+    rand: mulberry32(opt.seed != null ? opt.seed : 1),
+    tick: 0,
+  };
+}
+
+/* ---------- 地形：網格裡的初始沙面、網格外的沙灘都用這一支（接縫才對得上） ---------- */
+function baseH(w, x, z) {
+  if (w.flat) return w.base;
+  let h = w.base;
+  const zz = z - (w.NZ - 34);
+  if (zz > 0) h -= zz * 0.2;                  // 靠海那一側慢慢低下去
+  h += 0.9 * Math.sin(x * 0.061 + 1.3) * Math.sin(z * 0.047 + 0.4) + 0.5 * Math.sin(x * 0.13 + z * 0.09);
+  return Math.max(h, w.seaY - 14);
+}
+/* 一柱沙從底下堆滿：高度 h 的那一柱，第 y 格有多少沙。沙一律往下壓實，所以初始和網格外都照這樣算 */
+function colD(h, y) {
+  const m = Math.round((h + 0.5) * 255) - y * 255;
+  return m <= 0 ? 0 : m >= 255 ? 255 : m;
+}
+/* 初始濕度：靠海的沙面是濕的；往下挖兩三格就開始濕，海平面以下全濕 */
+function wetAt(w, y, h) {
+  if (y < w.seaY) return 255;
+  const ws = (w.seaY + 4.5 - h) / 4;
+  const wd = (h - y - 2.5) / 4;
+  const v = Math.max(ws, wd);
+  return v <= 0 ? 0 : v >= 1 ? 255 : Math.round(v * 255);
+}
+
+function initBeach(w) {
+  const { NX, NY, NZ, D, W, F, S, A } = w;
+  D.fill(0); W.fill(0); F.fill(0); S.fill(0); A.fill(0);
+  for (let z = 0; z < NZ; z++) for (let x = 0; x < NX; x++) {
+    const h = baseH(w, x, z);
+    for (let y = 0; y < NY; y++) {
+      const d = colD(h, y);
+      if (!d) break;
+      const i = (y * NZ + z) * NX + x;
+      D[i] = d; W[i] = wetAt(w, y, h);
+      F[i] = Math.min(200, 90 + Math.max(0, h - y) * 18);   // 越深越實
+      S[i] = 255;
+    }
+  }
+  w.awake.fill(0); w.dirty.fill(1); w.wdirty.fill(1);
+  w.tick = 0;
+}
+
+/* ---------- 取樣：網格外照地形公式算（給 mesher、raycast 用） ---------- */
+function sampleD(w, x, y, z) {
+  if (y < 0) return 255;
+  if (y >= w.NY) return 0;
+  if (x >= 0 && x < w.NX && z >= 0 && z < w.NZ) return w.D[(y * w.NZ + z) * w.NX + x];
+  return colD(baseH(w, x, z), y);
+}
+function sampleW(w, x, y, z) {
+  if (y >= 0 && y < w.NY && x >= 0 && x < w.NX && z >= 0 && z < w.NZ) return w.W[(y * w.NZ + z) * w.NX + x];
+  return wetAt(w, y, baseH(w, x, z));
+}
+function sampleA(w, x, y, z) {
+  if (y >= 0 && y < w.NY && x >= 0 && x < w.NX && z >= 0 && z < w.NZ) return w.A[(y * w.NZ + z) * w.NX + x];
+  return 0;
+}
+
+/* ---------- 醒睡與重建記號 ---------- */
+/* 一格變了：網格取樣會跨到隔壁區塊兩格（見 mesher.js），所以靠邊的格子連隔壁一起標 */
+function markCell(w, x, y, z, water) {
+  const arr = water ? w.wdirty : w.dirty;
+  const lx = x & 15, ly = y & 15, lz = z & 15;
+  const cx = x >> 4, cy = y >> 4, cz = z >> 4;
+  const x1 = lx >= 14 ? 1 : lx === 0 ? -1 : 0;
+  const y1 = ly >= 14 ? 1 : ly === 0 ? -1 : 0;
+  const z1 = lz >= 14 ? 1 : lz === 0 ? -1 : 0;
+  for (let a = 0; a <= (y1 ? 1 : 0); a++) {
+    const yy = cy + (a ? y1 : 0); if (yy < 0 || yy >= w.CY) continue;
+    for (let b = 0; b <= (z1 ? 1 : 0); b++) {
+      const zz = cz + (b ? z1 : 0); if (zz < 0 || zz >= w.CZ) continue;
+      for (let c = 0; c <= (x1 ? 1 : 0); c++) {
+        const xx = cx + (c ? x1 : 0); if (xx < 0 || xx >= w.CX) continue;
+        arr[(yy * w.CZ + zz) * w.CX + xx] = 1;
+      }
+    }
+  }
+}
+function wakeAround(w, cx, cy, cz) {
+  for (let y = cy - 1; y <= cy + 1; y++) { if (y < 0 || y >= w.CY) continue;
+    for (let z = cz - 1; z <= cz + 1; z++) { if (z < 0 || z >= w.CZ) continue;
+      for (let x = cx - 1; x <= cx + 1; x++) { if (x < 0 || x >= w.CX) continue;
+        w.awake[(y * w.CZ + z) * w.CX + x] = AWAKE_STEPS; } } }
+}
+/* 工具改過的範圍：叫醒、標重建 */
+function touchBox(w, x0, y0, z0, x1, y1, z1) {
+  x0 = Math.max(0, Math.floor(x0) - 2); y0 = Math.max(0, Math.floor(y0) - 2); z0 = Math.max(0, Math.floor(z0) - 2);
+  x1 = Math.min(w.NX - 1, Math.ceil(x1) + 2); y1 = Math.min(w.NY - 1, Math.ceil(y1) + 2); z1 = Math.min(w.NZ - 1, Math.ceil(z1) + 2);
+  for (let cy = y0 >> 4; cy <= y1 >> 4; cy++) for (let cz = z0 >> 4; cz <= z1 >> 4; cz++) for (let cx = x0 >> 4; cx <= x1 >> 4; cx++) {
+    wakeAround(w, cx, cy, cz);
+    const ci = (cy * w.CZ + cz) * w.CX + cx;
+    w.dirty[ci] = 1; w.wdirty[ci] = 1;
+    // 區塊邊上的格子會影響隔壁的網格
+    for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
+      const X = cx + dx, Y = cy + dy, Z = cz + dz;
+      if (X < 0 || Y < 0 || Z < 0 || X >= w.CX || Y >= w.CY || Z >= w.CZ) continue;
+      const cj = (Y * w.CZ + Z) * w.CX + X; w.dirty[cj] = 1; w.wdirty[cj] = 1;
+    }
+  }
+}
+
+/* ---------- 沙的黏性：濕＋壓實才黏；泡在水裡會變弱（見 D016） ---------- */
+function cohesion(w, i) {
+  const wet = w.W[i] / 255, firm = w.F[i] / 255;
+  let c = wet * (0.4 + 0.6 * firm);
+  if (w.A[i] > 0 || (i + w.L < w.N && w.A[i + w.L] > 100)) c *= 0.55;
+  return c;
+}
+
+/* 搬沙：連濕度、壓實一起按量平均；搬進有水的格子，擠出來的水換到原本那格（水量不變） */
+function moveSand(w, from, to, t, loosen) {
+  const D = w.D, W = w.W, F = w.F, A = w.A;
+  const dt = D[to];
+  const nt = dt + t;
+  W[to] = Math.round((W[to] * dt + W[from] * t) / nt);
+  F[to] = Math.min(255, Math.round((F[to] * dt + F[from] * loosen * t) / nt));   // Uint8Array 超過 255 會繞回去
+  D[to] = nt; D[from] -= t;
+  const ex = A[to] - (255 - D[to]);
+  if (ex > 0) { A[to] -= ex; A[from] += ex; }
+  if (!D[from]) { W[from] = 0; F[from] = 0; w.S[from] = 0; }
+}
+/* 從外面加沙（工具用）：擠出來的水往上推 */
+function addSand(w, i, t, wet, firm) {
+  const D = w.D, W = w.W, F = w.F, A = w.A;
+  const d = D[i], n = d + t;
+  W[i] = Math.round((W[i] * d + wet * t) / n);
+  F[i] = Math.round((F[i] * d + firm * t) / n);
+  D[i] = n;
+  const ex = A[i] - (255 - n);
+  if (ex > 0) {
+    A[i] -= ex;
+    const u = i + w.L;
+    if (u < w.N) A[u] = Math.min(255 - w.D[u], A[u] + ex);
+  }
+}
+
+const DIR8 = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]];
+const DIR4 = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+
+function sandCell(w, i, x, y, z) {
+  const D = w.D, S = w.S, NX = w.NX, NZ = w.NZ, L = w.L;
+  let changed = false;
+  const c = cohesion(w, i);
+
+  /* 1) 支撐：疊在實心的格子上就跟它一樣；懸空的靠旁邊、上面的沙撐，每隔一格少一截（見 D016） */
+  let s = 0;
+  if (y === 0) s = 255;
+  else {
+    const b = i - L;
+    if (D[b] >= 200) s = S[b];
+    if (s < 255 && c > 0.05) {
+      const span = c * 14;                         // 最黏的沙大約能懸空 14 格
+      const dl = span >= 1 ? Math.ceil(255 / span) : 255;
+      if (x > 0 && D[i - 1] >= 128 && S[i - 1] - dl > s) s = S[i - 1] - dl;
+      if (x < NX - 1 && D[i + 1] >= 128 && S[i + 1] - dl > s) s = S[i + 1] - dl;
+      if (z > 0 && D[i - NX] >= 128 && S[i - NX] - dl > s) s = S[i - NX] - dl;
+      if (z < NZ - 1 && D[i + NX] >= 128 && S[i + NX] - dl > s) s = S[i + NX] - dl;
+      if (y < w.NY - 1 && D[i + L] >= 128 && S[i + L] - 2 * dl > s) s = S[i + L] - 2 * dl;
+    }
+    if (s < 0) s = 0;
+  }
+  if (S[i] !== s) { S[i] = s; changed = true; }
+
+  /* 2) 往下掉：沒撐住就掉；不黏的沙底下有空就往下壓實 */
+  if (y > 0) {
+    const b = i - L;
+    const room = 255 - D[b];
+    if (room > 0 && (s === 0 || c < 0.2)) {
+      const t = Math.min(D[i], room);
+      moveSand(w, i, b, t, 0.7);
+      markCell(w, x, y, z); markCell(w, x, y - 1, z);
+      if (w.A[i] || w.A[b]) { markCell(w, x, y, z, true); markCell(w, x, y - 1, z, true); }
+      changed = true;
+      if (!D[i]) return true;
+      if (D[b] < 255) return true;                // 還沒壓實，下一步再說
+    }
+  }
+
+  /* 3) 往旁邊滑：跟隔壁那一柱的高度差超過安息角就滑下去一半（乾沙約 34 度；越黏越陡） */
+  const R = 0.67 + c * 4.5;
+  if (R < 3 && y > 0) {
+    const r0 = (w.rand() * 8) | 0;
+    for (let k = 0; k < 8; k++) {
+      const d = DIR8[(r0 + k) & 7];
+      const nx = x + d[0], nz = z + d[1];
+      if (nx < 0 || nz < 0 || nx >= NX || nz >= NZ) continue;
+      const side = i + d[0] + d[1] * NX;
+      if (D[side] >= 128) continue;
+      const diag = side - L;
+      const dist = (d[0] && d[1]) ? 1.414 : 1;
+      const diff = (D[i] + 255 - D[diag] - D[side]) / 255;   // 以下面一層為基準的高度差
+      if (diff <= R * dist) continue;
+      const t = Math.floor(Math.min(D[i], (diff - R * dist) * 127));
+      if (t < 2) continue;
+      const t1 = Math.min(t, 255 - D[diag]);
+      if (t1 > 0) { moveSand(w, i, diag, t1, 0.7); markCell(w, nx, y - 1, nz); }
+      const t2 = Math.min(t - t1, 255 - D[side]);
+      if (t2 > 0) { moveSand(w, i, side, t2, 0.7); markCell(w, nx, y, nz); }
+      markCell(w, x, y, z);
+      changed = true;
+      break;
+    }
+  }
+  return changed;
+}
+
+function waterCell(w, i, x, y, z) {
+  const D = w.D, A = w.A, W = w.W, NX = w.NX, NZ = w.NZ, L = w.L;
+  let changed = false;
+  const cap = 255 - D[i];
+  /* 被沙擠到：多的往上推 */
+  if (A[i] > cap && y < w.NY - 1) {
+    const u = i + L, room = 255 - D[u] - A[u];
+    const t = Math.min(A[i] - cap, room);
+    if (t > 0) { A[u] += t; A[i] -= t; markCell(w, x, y + 1, z, true); changed = true; }
+  }
+  /* 往下流 */
+  if (y > 0) {
+    const b = i - L, room = 255 - D[b] - A[b];
+    if (room > 0) {
+      const t = Math.min(A[i], room);
+      A[b] += t; A[i] -= t;
+      markCell(w, x, y, z, true); markCell(w, x, y - 1, z, true);
+      changed = true;
+      if (!A[i]) return true;
+    }
+  }
+  /* 被沙吸走：一份水濕兩份沙（沙子有縫，見 D017）。
+     吸得慢一點：一步只吸一兩份，倒一桶水下去先積成水窪，幾秒後才滲光（小朋友才看得到水） */
+  if (w.absorb) {
+    if (y > 0) {
+      const b = i - L;
+      if (D[b] >= 128 && W[b] < 255) {
+        const t = Math.min(A[i], 2, Math.ceil((255 - W[b]) / 2));
+        A[i] -= t; W[b] = Math.min(255, W[b] + t * 2);
+        markCell(w, x, y - 1, z); markCell(w, x, y, z, true); changed = true;
+      }
+    }
+    if (D[i] > 0 && W[i] < 255 && A[i]) {
+      const t = Math.min(A[i], 1, Math.ceil((255 - W[i]) / 2));
+      A[i] -= t; W[i] = Math.min(255, W[i] + t * 2);
+      markCell(w, x, y, z); changed = true;
+    }
+    for (let k = 0; k < 4 && A[i] && (w.tick & 3) === 0; k++) {
+      const d = DIR4[k], nx = x + d[0], nz = z + d[1];
+      if (nx < 0 || nz < 0 || nx >= NX || nz >= NZ) continue;
+      const n = i + d[0] + d[1] * NX;
+      if (D[n] >= 128 && W[n] < 255) { A[i]--; W[n] = Math.min(255, W[n] + 2); markCell(w, nx, y, nz); changed = true; }
+    }
+    if (A[i] && A[i] <= 2 && y > 0 && D[i - L] >= 128 && A[i + (y < w.NY - 1 ? L : 0)] === 0) { A[i] = 0; markCell(w, x, y, z, true); changed = true; }   // 薄到看不見就算蒸發
+    if (!A[i]) return changed;
+  }
+  /* 往旁邊攤：跟隔壁同一層比，差超過 3 才流，一次流差的四分之一 */
+  const r0 = (w.rand() * 4) | 0;
+  for (let k = 0; k < 4; k++) {
+    const d = DIR4[(r0 + k) & 3], nx = x + d[0], nz = z + d[1];
+    if (nx < 0 || nz < 0 || nx >= NX || nz >= NZ) continue;
+    const n = i + d[0] + d[1] * NX;
+    const room = 255 - D[n] - A[n];
+    if (room <= 0) continue;
+    const diff = A[i] - A[n];
+    if (diff <= 3) continue;
+    const t = Math.min(room, Math.max(1, diff >> 2));
+    A[n] += t; A[i] -= t;
+    markCell(w, x, y, z, true); markCell(w, nx, y, nz, true);
+    changed = true;
+  }
+  return changed;
+}
+
+/* 地下水：挖到海平面以下的洞，洞底慢慢滲水上來（見 D017） */
+function spring(w, i, x, y, z) {
+  if (w.D[i] >= 200) return false;
+  const room = 255 - w.D[i] - w.A[i];
+  if (room <= 0) return false;
+  w.A[i] += Math.min(room, 10);
+  markCell(w, x, y, z, true);
+  return true;
+}
+
+function stepChunk(w, cx, cy, cz) {
+  const { NX, NZ, D, A } = w;
+  const x0 = cx * CH, y0 = cy * CH, z0 = cz * CH;
+  const flip = w.tick & 1;
+  const springY = w.springs ? w.seaY : 0;
+  let changed = false;
+  for (let y = y0; y < y0 + CH; y++) {
+    for (let zk = 0; zk < CH; zk++) {
+      const z = flip ? z0 + CH - 1 - zk : z0 + zk;
+      for (let k = 0; k < CH; k++) {
+        const x = flip ? x0 + CH - 1 - k : x0 + k;
+        const i = (y * NZ + z) * NX + x;
+        if (D[i] && sandCell(w, i, x, y, z)) changed = true;
+        if (A[i] && waterCell(w, i, x, y, z)) changed = true;
+        if (y < springY && spring(w, i, x, y, z)) changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+/* 一步：從下往上算醒著的區塊（沙一步最多掉一格） */
+function step(w) {
+  w.tick++;
+  const { CX, CY, CZ, awake } = w;
+  let active = 0;
+  for (let cy = 0; cy < CY; cy++) for (let cz = 0; cz < CZ; cz++) for (let cx = 0; cx < CX; cx++) {
+    const ci = (cy * CZ + cz) * CX + cx;
+    if (!awake[ci]) continue;
+    active++;
+    if (stepChunk(w, cx, cy, cz)) wakeAround(w, cx, cy, cz);
+    else awake[ci]--;
+  }
+  return active;
+}
+
+/* ============================================================
+   工具：都只改格子，畫面、動畫在 tools.js（見 D018）
+   座標一律是網格座標（格），dir 是單位向量
+   ============================================================ */
+function forBall(w, cx, cy, cz, r, fn) {
+  const x0 = Math.max(0, Math.floor(cx - r)), x1 = Math.min(w.NX - 1, Math.ceil(cx + r));
+  const y0 = Math.max(0, Math.floor(cy - r)), y1 = Math.min(w.NY - 1, Math.ceil(cy + r));
+  const z0 = Math.max(0, Math.floor(cz - r)), z1 = Math.min(w.NZ - 1, Math.ceil(cz + r));
+  for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) for (let x = x0; x <= x1; x++) {
+    const dx = x - cx, dy = y - cy, dz = z - cz;
+    const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    if (d <= r) fn((y * w.NZ + z) * w.NX + x, d, x, y, z);
+  }
+  touchBox(w, cx - r, cy - r, cz - r, cx + r, cy + r, cz + r);
+}
+
+/* 小鏟子挖一鏟：以表面往裡一點為中心挖一顆球，回傳挖起來的沙量、平均濕度、球心 */
+function dig(w, px, py, pz, dx, dy, dz, r) {
+  const cx = px + dx * r * 0.45, cy = py + dy * r * 0.45, cz = pz + dz * r * 0.45;
+  let mass = 0, wet = 0;
+  forBall(w, cx, cy, cz, r, (i, d) => {
+    const D = w.D[i]; if (!D) return;
+    const f = d < r - 1.2 ? 1 : (r - d) / 1.2;
+    const t = Math.min(D, Math.round(D * f));
+    if (!t) return;
+    mass += t; wet += w.W[i] * t;
+    w.D[i] -= t;
+    if (!w.D[i]) { w.W[i] = 0; w.F[i] = 0; w.S[i] = 0; }
+  });
+  return { mass, wet: mass ? wet / mass : 0, cx, cy, cz };
+}
+/* 一顆球裡有多少沙（挖完之後看洞有沒有被塌下來的沙填回去） */
+function massNear(w, px, py, pz, r) {
+  let sum = 0;
+  const x0 = Math.max(0, Math.floor(px - r)), x1 = Math.min(w.NX - 1, Math.ceil(px + r));
+  const y0 = Math.max(0, Math.floor(py - r)), y1 = Math.min(w.NY - 1, Math.ceil(py + r));
+  const z0 = Math.max(0, Math.floor(pz - r)), z1 = Math.min(w.NZ - 1, Math.ceil(pz + r));
+  for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) for (let x = x0; x <= x1; x++) {
+    const dx = x - px, dy = y - py, dz = z - pz;
+    if (dx * dx + dy * dy + dz * dz <= r * r) sum += w.D[(y * w.NZ + z) * w.NX + x];
+  }
+  return sum;
+}
+
+/* 倒沙：在點上方堆一團，沙量剛好等於 mass（放不下就往外擴），之後交給模擬塌成沙堆 */
+function dump(w, px, py, pz, mass, wet) {
+  let left = Math.round(mass);
+  let r = Math.cbrt(left / 255 * 3 / (4 * Math.PI)) * 1.15 + 0.5;
+  for (let tries = 0; left > 0 && tries < 8; tries++, r += 1) {
+    const cy = py + r * 0.55;
+    const cells = [];
+    forBall(w, px, cy, pz, r, (i, d, x, y, z) => { cells.push(i); });
+    cells.sort((a, b) => a - b);               // 從下往上填
+    for (const i of cells) {
+      if (left <= 0) break;
+      const room = 255 - w.D[i];
+      if (room <= 0) continue;
+      const t = Math.min(room, left);
+      addSand(w, i, t, wet, 40);               // 倒出來的沙是鬆的
+      left -= t;
+    }
+  }
+  return Math.round(mass) - left;
+}
+
+/* 小手拍一下（見 D018）：手往裡壓 1.2 格，凸出那個平面的沙推去填旁邊的凹處（量不變），表面那層壓實。
+   凹處要「背後貼著實心的沙」才收（往上拍＝底下有沙、拍牆＝牆裡有沙），不然會把沙推到半空中。 */
+function press(w, px, py, pz, nx, ny, nz, r, strength) {
+  const depth = 1.2 * strength;
+  const qx = px - nx * depth, qy = py - ny * depth, qz = pz - nz * depth;   // 壓下去之後的平面
+  const give = [], take = [];
+  forBall(w, px, py, pz, r, (i, d, x, y, z) => {
+    const s = (x - qx) * nx + (y - qy) * ny + (z - qz) * nz;               // >0：凸出平面
+    const fall = 1 - d / r;
+    if (w.D[i] && s > 0.25) give.push([i, s, fall]);
+    else if (s <= 0 && s > -1.5 && w.D[i] < 255) {
+      const bx = Math.round(x - nx), by = Math.round(y - ny), bz = Math.round(z - nz);
+      if (by < 0 || (bx >= 0 && by < w.NY && bz >= 0 && bx < w.NX && bz < w.NZ && w.D[(by * w.NZ + bz) * w.NX + bx] >= 200)) take.push([i, s]);
+    }
+    if (w.D[i] && s > -2 && s <= 1.5) w.F[i] = Math.min(255, w.F[i] + Math.round(70 * fall * strength));
+  });
+  give.sort((a, b) => b[1] - a[1]);            // 最凸的先推
+  take.sort((a, b) => a[1] - b[1]);            // 最凹的先填
+  let k = 0;
+  for (const [i, s, fall] of give) {
+    let t = Math.round(w.D[i] * Math.min(1, fall * strength * 1.5));
+    while (t > 0 && k < take.length) {
+      const j = take[k][0];
+      const room = 255 - w.D[j];
+      if (room <= 0) { k++; continue; }
+      const m = Math.min(room, t, w.D[i]);
+      if (m <= 0) break;
+      moveSand(w, i, j, m, 1.3);
+      t -= m;
+    }
+    if (k >= take.length) break;
+  }
+}
+
+/* 小水桶倒水：加在點上方，回傳實際倒進去的量 */
+function pour(w, px, py, pz, amount) {
+  let left = Math.round(amount);
+  forBall(w, px, py + 2.5, pz, 1.8, i => {
+    if (left <= 0) return;
+    const room = 255 - w.D[i] - w.A[i];
+    if (room <= 0) return;
+    const t = Math.min(room, left);
+    w.A[i] += t; left -= t;
+  });
+  return Math.round(amount) - left;
+}
+/* 小水桶舀水：從水窪裡拿 */
+function takeWater(w, px, py, pz, r, want) {
+  let got = 0;
+  forBall(w, px, py, pz, r, i => {
+    if (got >= want || !w.A[i]) return;
+    const t = Math.min(w.A[i], want - got);
+    w.A[i] -= t; got += t;
+  });
+  return got;
+}
+
+/* ---------- 塑膠模具：造型用帶號距離（負的在裡面），單位是格，ly 從沙面往上量 ---------- */
+function sdStar(x, z, ro, ri) {
+  // 五角星（iq 的寫法）：ro 外徑、ri 內徑
+  const n = 5, an = Math.PI / n;
+  let a = Math.atan2(x, z) + Math.PI;
+  const r = Math.hypot(x, z);
+  a = ((a % (2 * an)) + 2 * an) % (2 * an) - an;
+  const px = Math.cos(a) * r, pz = Math.abs(Math.sin(a) * r);
+  // 線段 (ro,0)-(ri cos an, ri sin an) 的距離
+  const ax = ro, az = 0, bx = ri * Math.cos(an), bz = ri * Math.sin(an);
+  const ex = bx - ax, ez = bz - az, wx = px - ax, wz = pz - az;
+  const h = Math.max(0, Math.min(1, (wx * ex + wz * ez) / (ex * ex + ez * ez)));
+  const dx = wx - ex * h, dz = wz - ez * h;
+  const d = Math.hypot(dx, dz);
+  return (wx * ez - wz * ex) < 0 ? -d : d;      // 跟原點在線段同一側＝在星星裡面（負的）
+}
+const MOLDS = {
+  tower: {
+    name: '城堡塔', r: 9, h: 15,
+    sd(x, y, z) {
+      const rad = Math.hypot(x, z);
+      const rr = 7.2 - Math.max(0, y) * 0.12;
+      let body = Math.max(rad - rr, y - 12);
+      const groove = Math.hypot(rad - rr, y - 6) - 0.7;               // 腰上一圈凹槽
+      body = Math.max(body, -groove);
+      const rt = 7.2 - 12 * 0.12;
+      const ang = Math.cos(6 * Math.atan2(z, x));
+      let mer = Math.max(rad - rt, (rt - 2.4) - rad, y - 14.6, 11.5 - y, -ang * 2.2);   // 頂上 6 個城垛
+      return Math.min(body, mer);
+    },
+  },
+  wall: {
+    name: '城牆', r: 9, h: 10,
+    sd(x, y, z) {
+      const bx = Math.abs(x) - 7.5, bz = Math.abs(z) - 2.2;
+      let body = Math.max(bx, bz, y - 7);
+      const m = Math.abs((((x + 7.5) % 5) + 5) % 5 - 2.5) - 1.3;          // 一段一個城垛
+      const mer = Math.max(bx, bz, y - 9.2, 6.5 - y, -m);
+      return Math.min(body, mer);
+    },
+  },
+  star: {
+    name: '星星', r: 9, h: 6,
+    sd(x, y, z) {
+      const s = sdStar(x, z, 8.2, 3.6);
+      const top = 3.2 + Math.min(1.8, Math.max(0, -s) * 0.45);           // 中間高、尖角低
+      return Math.max(s, y - top);
+    },
+  },
+  shell: {
+    name: '貝殼', r: 9, h: 6,
+    sd(x, y, z) {
+      const zz = z + 3.5;                                                 // 殼的根部在後面
+      const rad = Math.hypot(x, zz);
+      const th = Math.atan2(x, zz);                                       // 0 朝前
+      const R = 7.6 + 0.45 * Math.cos(th * 9);
+      let foot = Math.max(rad - R, (Math.abs(th) - 1.15) * Math.max(rad, 2));
+      const ear = Math.max(Math.abs(x) - 3, Math.abs(zz - 0.6) - 1.4);   // 根部兩邊的小耳朵
+      foot = Math.min(foot, ear);
+      const top = 3.6 * (1 - (rad / 8.5) * (rad / 8.5)) + 0.55 * Math.cos(th * 9) * Math.min(1, rad / 4) + 0.6;
+      return Math.max(foot, y - top);
+    },
+  },
+};
+
+/* 壓模具：造型範圍內補滿濕、壓實的沙；腳底往下延伸 3 格接到地面 */
+function stamp(w, mold, px, py, pz, yaw) {
+  const m = typeof mold === 'string' ? MOLDS[mold] : mold;
+  const cs = Math.cos(yaw), sn = Math.sin(yaw);
+  const R = m.r + 1;
+  let added = 0;
+  const x0 = Math.max(0, Math.floor(px - R)), x1 = Math.min(w.NX - 1, Math.ceil(px + R));
+  const z0 = Math.max(0, Math.floor(pz - R)), z1 = Math.min(w.NZ - 1, Math.ceil(pz + R));
+  const y0 = Math.max(0, Math.floor(py - 4)), y1 = Math.min(w.NY - 1, Math.ceil(py + m.h + 1));
+  for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) for (let x = x0; x <= x1; x++) {
+    const rx = x - px, rz = z - pz;
+    const lx = rx * cs - rz * sn, lz = rx * sn + rz * cs;
+    const ly = y - (py - 1);
+    if (ly < -3) continue;
+    const sd = m.sd(lx, Math.max(0, ly), lz);     // 沙面以下照底面的形狀往下延伸
+    const fill = Math.max(0, Math.min(1, 0.5 - sd));
+    if (fill <= 0) continue;
+    const i = (y * w.NZ + z) * w.NX + x;
+    const want = Math.round(fill * 255);
+    if (want > w.D[i]) { added += want - w.D[i]; addSand(w, i, want - w.D[i], 235, 235); }
+    if (fill > 0.3) { w.W[i] = Math.max(w.W[i], 235); w.F[i] = Math.max(w.F[i], 235); w.S[i] = 255; }
+  }
+  touchBox(w, x0, y0, z0, x1, y1, z1);
+  return added;
+}
+
+/* ---------- 滑鼠點到哪：沿著射線取樣，碰到沙（或水、海）就停 ---------- */
+function tri(w, px, py, pz, fn) {
+  const x0 = Math.floor(px), y0 = Math.floor(py), z0 = Math.floor(pz);
+  const fx = px - x0, fy = py - y0, fz = pz - z0;
+  const c000 = fn(w, x0, y0, z0), c100 = fn(w, x0 + 1, y0, z0), c010 = fn(w, x0, y0 + 1, z0), c110 = fn(w, x0 + 1, y0 + 1, z0);
+  const c001 = fn(w, x0, y0, z0 + 1), c101 = fn(w, x0 + 1, y0, z0 + 1), c011 = fn(w, x0, y0 + 1, z0 + 1), c111 = fn(w, x0 + 1, y0 + 1, z0 + 1);
+  const a = c000 + (c100 - c000) * fx, b = c010 + (c110 - c010) * fx;
+  const c = c001 + (c101 - c001) * fx, d = c011 + (c111 - c011) * fx;
+  const e = a + (b - a) * fy, f = c + (d - c) * fy;
+  return e + (f - e) * fz;
+}
+function raycast(w, ox, oy, oz, dx, dy, dz, maxT, skipWater) {
+  maxT = maxT || 600;
+  let t = 0;
+  const top = w.NY + 1;
+  if (oy > top) { if (dy >= 0) return null; t = (oy - top) / -dy; }
+  const st = 0.35;
+  let pt = t;
+  for (; t < maxT; t += st) {
+    const x = ox + dx * t, y = oy + dy * t, z = oz + dz * t;
+    if (y < -2) return null;
+    const inGrid = x >= 0 && x <= w.NX - 1 && z >= 0 && z <= w.NZ - 1;
+    if (y < w.seaY && !inGrid && baseH(w, x, z) < w.seaY) {
+      const ts = (w.seaY - oy) / dy;
+      return { kind: 'sea', t: ts, x: ox + dx * ts, y: w.seaY, z: oz + dz * ts, nx: 0, ny: 1, nz: 0, inGrid: false };
+    }
+    if (!skipWater && inGrid && tri(w, x, y, z, sampleA) >= 110) return finish('water', pt, t);
+    if (tri(w, x, y, z, sampleD) >= 128) return finish('sand', pt, t);
+    pt = t;
+  }
+  return null;
+  function finish(kind, a, b) {
+    const fn = kind === 'sand' ? sampleD : sampleA, iso = kind === 'sand' ? 128 : 110;
+    for (let k = 0; k < 8; k++) {
+      const m = (a + b) / 2;
+      if (tri(w, ox + dx * m, oy + dy * m, oz + dz * m, fn) >= iso) b = m; else a = m;
+    }
+    const x = ox + dx * b, y = oy + dy * b, z = oz + dz * b;
+    const e = 0.6;
+    let gx = tri(w, x + e, y, z, sampleD) - tri(w, x - e, y, z, sampleD);
+    let gy = tri(w, x, y + e, z, sampleD) - tri(w, x, y - e, z, sampleD);
+    let gz = tri(w, x, y, z + e, sampleD) - tri(w, x, y, z - e, sampleD);
+    let len = Math.hypot(gx, gy, gz);
+    if (kind === 'water' || len < 1e-3) { gx = 0; gy = -1; gz = 0; len = 1; }
+    return { kind, t: b, x, y, z, nx: -gx / len, ny: -gy / len, nz: -gz / len,
+             inGrid: x >= 0 && x <= w.NX - 1 && z >= 0 && z <= w.NZ - 1 };
+  }
+}
+
+function totals(w) {
+  let sand = 0, water = 0;
+  for (let i = 0; i < w.N; i++) { sand += w.D[i]; water += w.A[i]; }
+  return { sand, water };
+}
+function awakeCount(w) { let n = 0; for (let i = 0; i < w.awake.length; i++) if (w.awake[i]) n++; return n; }
+
+const api = {
+  CH, createWorld, initBeach, step, baseH, colD, wetAt,
+  sampleD, sampleW, sampleA, touchBox,
+  dig, massNear, dump, press, pour, takeWater, stamp, MOLDS,
+  raycast, totals, awakeCount,
+};
+if (typeof module !== 'undefined' && module.exports) module.exports = api;
+else root.SandSim = api;
+})(typeof window !== 'undefined' ? window : this);

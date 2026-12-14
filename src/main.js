@@ -1,0 +1,329 @@
+/* ============================================================
+   main.js — 開場、主迴圈、相機、滑鼠鍵盤、畫面上的按鈕（見 開發筆記 D018、D019）
+   classic script：three、sim、mesher、look、tools 都已經掛在 window 上
+   ============================================================ */
+(function () {
+'use strict';
+
+const VERSION = '0.1.0';         // 版本號只放這裡，每次 commit 都跳（見 開發筆記 D012）
+const SIM_HZ = 90;               // 模擬一秒跑幾步（沙一步最多掉一格）
+const MESH_BUDGET_MS = 7;        // 一幀最多花多久重建網格
+
+function boot() {
+  const canvas = document.getElementById('cv');
+  let renderer;
+  try { renderer = new THREE.WebGLRenderer({ canvas, antialias: true }); }
+  catch (e) { showError('這台電腦的瀏覽器開不了 3D（WebGL）。換 Chrome 或 Edge 試試看。'); return; }
+  renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+  renderer.setSize(innerWidth, innerHeight, false);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(38, innerWidth / innerHeight, 1, 3000);
+  const sim = SandSim;
+  const world = sim.createWorld();
+  sim.initBeach(world);
+  const NX = world.NX, NZ = world.NZ;
+  const look = Look.build(renderer, scene, world, sim);
+  const mesher = SandMesher.createMesher(world);
+
+  /* ---------- 一個區塊一個網格：沙、水分開 ---------- */
+  const nch = world.CX * world.CY * world.CZ;
+  const sandMeshes = new Array(nch).fill(null), waterMeshes = new Array(nch).fill(null);
+  function setMesh(list, ci, data, mat, water) {
+    let mesh = list[ci];
+    if (!data) { if (mesh) mesh.visible = false; return; }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(data.pos, 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(data.nrm, 3));
+    if (!water) g.setAttribute('color', new THREE.BufferAttribute(data.col, 3));
+    g.setAttribute('aWet', new THREE.BufferAttribute(data.wet, 1));     // 沙：濕度；水：附近有多少水
+    g.setIndex(new THREE.BufferAttribute(data.idx, 1));
+    g.computeBoundingSphere();
+    if (!mesh) {
+      mesh = new THREE.Mesh(g, mat);
+      mesh.castShadow = !water; mesh.receiveShadow = true;
+      if (water) mesh.renderOrder = 1;
+      scene.add(mesh); list[ci] = mesh;
+    } else { mesh.geometry.dispose(); mesh.geometry = g; mesh.visible = true; }
+  }
+  function rebuild(ci, water) {
+    const cx = ci % world.CX, cz = Math.floor(ci / world.CX) % world.CZ, cy = Math.floor(ci / (world.CX * world.CZ));
+    const d = SandMesher.meshChunk(mesher, world, sim, cx, cy, cz, water ? 'water' : 'sand');
+    setMesh(water ? waterMeshes : sandMeshes, ci, d, water ? look.waterMat : look.sandMat, water);
+  }
+  function rebuildAll() {
+    for (let ci = 0; ci < nch; ci++) { rebuild(ci, false); rebuild(ci, true); }
+    world.dirty.fill(0); world.wdirty.fill(0);
+  }
+  const tb = performance.now();
+  rebuildAll();
+  const bootMeshMs = performance.now() - tb;
+  let meshCursor = 0;
+  function rebuildDirty() {
+    const t0 = performance.now();
+    let n = 0;
+    for (let k = 0; k < nch; k++) {
+      const ci = (meshCursor + k) % nch;
+      if (world.dirty[ci]) { world.dirty[ci] = 0; rebuild(ci, false); n++; }
+      if (world.wdirty[ci]) { world.wdirty[ci] = 0; rebuild(ci, true); n++; }
+      if (performance.now() - t0 > MESH_BUDGET_MS) { meshCursor = (ci + 1) % nch; break; }
+    }
+    return n;
+  }
+
+  /* ---------- 相機：繞著沙灘中間轉；右鍵拖曳轉、滾輪拉近拉遠 ---------- */
+  const cam = { theta: Math.PI + 0.35, phi: 0.98, r: 178, goal: { theta: Math.PI + 0.35, phi: 0.98, r: 178 },
+                target: new THREE.Vector3(0, 16, 4) };
+  const fwd = new THREE.Vector3();
+  function placeCamera(dt) {
+    const k = Math.min(1, dt * 9);
+    cam.theta += (cam.goal.theta - cam.theta) * k;
+    cam.phi += (cam.goal.phi - cam.phi) * k;
+    cam.r += (cam.goal.r - cam.r) * k;
+    const s = Math.sin(cam.phi);
+    camera.position.set(cam.target.x + cam.r * s * Math.sin(cam.theta), cam.target.y + cam.r * Math.cos(cam.phi), cam.target.z + cam.r * s * Math.cos(cam.theta));
+    camera.lookAt(cam.target);
+    fwd.set(Math.sin(cam.theta), 0, Math.cos(cam.theta));
+  }
+  const turn = (d) => { cam.goal.theta += d; };
+  const tilt = (d) => { cam.goal.phi = Math.max(0.38, Math.min(1.28, cam.goal.phi + d)); };
+  const zoom = (f) => { cam.goal.r = Math.max(70, Math.min(320, cam.goal.r * f)); };
+  placeCamera(1);
+
+  /* ---------- 滑鼠 ---------- */
+  const ptr = { x: 0, y: 0, inside: false, down: false, pressed: false, rot: false, lx: 0, ly: 0,
+                hit: null, hitW: null, fwd, dir: new THREE.Vector3() };
+  const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
+  canvas.addEventListener('pointermove', e => {
+    ptr.x = e.clientX; ptr.y = e.clientY; ptr.inside = true;
+    if (ptr.rot) { turn(-(e.clientX - ptr.lx) * 0.0065); tilt(-(e.clientY - ptr.ly) * 0.005); ptr.lx = e.clientX; ptr.ly = e.clientY; }
+  });
+  canvas.addEventListener('pointerleave', () => { ptr.inside = false; });
+  canvas.addEventListener('pointerdown', e => {
+    canvas.setPointerCapture(e.pointerId);
+    ptr.x = e.clientX; ptr.y = e.clientY; ptr.inside = true;
+    if (e.button === 0) { ptr.down = true; ptr.pressed = true; }
+    else if (e.button === 2 || e.button === 1) { ptr.rot = true; ptr.lx = e.clientX; ptr.ly = e.clientY; }
+  });
+  canvas.addEventListener('pointerup', e => {
+    if (e.button === 0) ptr.down = false;
+    if (e.button === 2 || e.button === 1) ptr.rot = false;
+  });
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+  canvas.addEventListener('wheel', e => { e.preventDefault(); zoom(Math.exp(e.deltaY * 0.0011)); }, { passive: false });
+  addEventListener('blur', () => { ptr.down = false; ptr.rot = false; });
+
+  function castPointer() {
+    ptr.hit = ptr.hitW = null;
+    if (!ptr.inside) return;
+    ndc.set((ptr.x / innerWidth) * 2 - 1, -(ptr.y / innerHeight) * 2 + 1);
+    ray.setFromCamera(ndc, camera);
+    const o = ray.ray.origin, d = ray.ray.direction;
+    ptr.dir.copy(d);
+    const gx = o.x + NX / 2, gz = o.z + NZ / 2;
+    ptr.hit = sim.raycast(world, gx, o.y, gz, d.x, d.y, d.z, 900, true);
+    ptr.hitW = sim.raycast(world, gx, o.y, gz, d.x, d.y, d.z, 900, false);
+  }
+
+  /* ---------- 畫面上的字與按鈕 ---------- */
+  const $ = (id) => document.getElementById(id);
+  const hintEl = $('hint'), toastEl = $('toast');
+  let hintText = '';
+  function onHint(s) { if (s !== hintText) { hintText = s; hintEl.textContent = s; } }
+  let toastTimer = 0;
+  function toast(s, sec) {
+    toastEl.textContent = s; toastEl.classList.add('show');
+    toastTimer = sec || 4;
+  }
+  /* 乾沙挖隧道會塌（見 D018）：挖的是乾乾的沙，而且挖在沙堆的斜坡、或挖出了懸空（洞頂上面還有沙），
+     1.2 秒後洞被塌下來的沙填回四成五以上，就教一下要先弄濕。平地往下挖的不算（往下挖本來就會滑一點下來） */
+  let clock = 0, lastCollapseToast = -99, tunnelCheck = null;
+  function onAction(kind, r) {
+    if (kind !== 'dig' || !r) return;
+    if (r.mass === 0) { toast('這裡挖不到沙喔'); return; }
+    const overhang = sim.massNear(world, r.cx, r.cy + r.r + 0.8, r.cz, 1.2) > 255 * 2;   // 緊貼洞頂上面有沒有沙
+    if (r.wet < 120 && (overhang || r.ny < 0.9)) tunnelCheck = { at: clock + 1.2, x: r.cx, y: r.cy, z: r.cz, r: r.r * 0.75 };
+  }
+  function checkTunnel() {
+    if (!tunnelCheck || clock < tunnelCheck.at) return;
+    const c = tunnelCheck; tunnelCheck = null;
+    const full = 4 / 3 * Math.PI * c.r * c.r * c.r * 255;
+    if (sim.massNear(world, c.x, c.y, c.z, c.r) > full * 0.45 && clock - lastCollapseToast > 12) {
+      toast('乾乾的沙撐不住，塌下來了！先倒點水、用小手拍一拍，再挖隧道看看', 5);
+      lastCollapseToast = clock;
+    }
+  }
+
+  const tools = Tools.create({ scene, world, sim, look, onHint, onAction });
+  const TOOL_LIST = [['shovel', '小鏟子', '1'], ['hand', '小手', '2'], ['bucket', '小水桶', '3'], ['mold', '模具', '4']];
+  const bar = $('toolbar');
+  const toolBtn = {};
+  for (const [id, name, key] of TOOL_LIST) {
+    const b = document.createElement('button');
+    b.className = 'tbtn'; b.dataset.tool = id; b.title = name + '（' + key + '）';
+    b.innerHTML = '<img alt=""><span></span>' + (id === 'bucket' ? '<i class="meter"><i></i></i>' : '') + (id === 'shovel' ? '<i class="load"></i>' : '');
+    b.querySelector('img').src = tools.icons[id];
+    b.querySelector('span').textContent = name;
+    b.addEventListener('click', () => pickTool(id));
+    bar.appendChild(b); toolBtn[id] = b;
+  }
+  const moldBar = $('molds');
+  const moldBtn = {};
+  for (const id of Object.keys(sim.MOLDS)) {
+    const b = document.createElement('button');
+    b.className = 'mbtn'; b.dataset.mold = id;
+    b.innerHTML = '<img alt=""><span></span>';
+    b.querySelector('img').src = tools.icons['mold-' + id];
+    b.querySelector('span').textContent = sim.MOLDS[id].name;
+    b.addEventListener('click', () => pickMold(id));
+    moldBar.appendChild(b); moldBtn[id] = b;
+  }
+  const turnBtn = document.createElement('button');
+  turnBtn.className = 'mbtn turn'; turnBtn.title = '轉方向（R）';
+  turnBtn.innerHTML = '<b>↻</b><span>轉方向</span>';
+  turnBtn.addEventListener('click', () => tools.turnMold());
+  moldBar.appendChild(turnBtn);
+
+  function pickTool(id) {
+    tools.setTool(id);
+    for (const k in toolBtn) toolBtn[k].classList.toggle('on', k === id);
+    moldBar.classList.toggle('show', id === 'mold');
+    document.body.classList.toggle('mold-open', id === 'mold');
+  }
+  function pickMold(id) {
+    tools.setMold(id);
+    for (const k in moldBtn) moldBtn[k].classList.toggle('on', k === id);
+    toolBtn.mold.querySelector('img').src = tools.icons['mold-' + id];
+  }
+  pickTool('shovel'); pickMold('tower');
+
+  /* 相機按鈕：按住一直轉 */
+  const hold = { l: 0, r: 0, in: 0, out: 0 };
+  for (const [id, key] of [['camL', 'l'], ['camR', 'r'], ['zoomIn', 'in'], ['zoomOut', 'out']]) {
+    const b = $(id);
+    b.addEventListener('pointerdown', e => { hold[key] = 1; b.setPointerCapture(e.pointerId); });
+    b.addEventListener('pointerup', () => { hold[key] = 0; });
+    b.addEventListener('pointercancel', () => { hold[key] = 0; });
+  }
+  addEventListener('keydown', e => {
+    if (e.repeat && !/Arrow/.test(e.key)) return;
+    const t = TOOL_LIST.find(x => x[2] === e.key);
+    if (t) pickTool(t[0]);
+    else if (e.key === 'r' || e.key === 'R') tools.turnMold();
+    else if (e.key === 'ArrowLeft') turn(0.06);
+    else if (e.key === 'ArrowRight') turn(-0.06);
+    else if (e.key === 'ArrowUp') tilt(-0.04);
+    else if (e.key === 'ArrowDown') tilt(0.04);
+    else if (e.key === '+' || e.key === '=') zoom(0.9);
+    else if (e.key === '-') zoom(1.1);
+    else if (e.key === 'Escape') { $('card').classList.remove('show'); $('confirm').hidden = true; }
+  });
+
+  /* 整平：先問一次 */
+  $('btnReset').addEventListener('click', () => { $('confirm').hidden = false; });
+  $('cfNo').addEventListener('click', () => { $('confirm').hidden = true; });
+  $('cfYes').addEventListener('click', () => {
+    $('confirm').hidden = true;
+    sim.initBeach(world);
+    rebuildAll();
+    tools.state.load.mass = 0; tools.state.water = tools.BUCKET_CAP * 0.6;
+    toast('沙灘整平了，重新開始吧！', 2.5);
+  });
+  /* 說明卡：一開始就打開 */
+  const card = $('card');
+  card.querySelectorAll('[data-icon]').forEach(img => { img.src = tools.icons[img.dataset.icon]; });
+  $('btnHelp').addEventListener('click', () => card.classList.add('show'));
+  $('start').addEventListener('click', () => card.classList.remove('show'));
+  card.classList.add('show');
+
+  $('ver').textContent = 'v' + VERSION;
+  addEventListener('resize', () => {
+    renderer.setSize(innerWidth, innerHeight, false);
+    camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  });
+
+  /* ---------- 主迴圈 ---------- */
+  const stats = { fps: 0, simMs: 0, meshMs: 0, steps: 0, awake: 0, bootMeshMs };
+  const debugEl = /[?&]debug/.test(location.search) ? $('debug') : null;
+  if (debugEl) debugEl.hidden = false;
+  let last = performance.now(), acc = 0, fpsAcc = 0, fpsN = 0;
+  function frame(now) {
+    requestAnimationFrame(frame);
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    clock += dt;
+    if (hold.l) turn(1.4 * dt); if (hold.r) turn(-1.4 * dt);
+    if (hold.in) zoom(Math.exp(-1.2 * dt)); if (hold.out) zoom(Math.exp(1.2 * dt));
+    placeCamera(dt);
+
+    acc += dt;
+    let steps = 0;
+    const t0 = performance.now();
+    while (acc >= 1 / SIM_HZ && steps < 3) { stats.awake = sim.step(world); acc -= 1 / SIM_HZ; steps++; }
+    if (steps === 3) acc = 0;
+    const t1 = performance.now();
+    rebuildDirty();
+    const t2 = performance.now();
+    stats.simMs = stats.simMs * 0.9 + (t1 - t0) * 0.1;
+    stats.meshMs = stats.meshMs * 0.9 + (t2 - t1) * 0.1;
+    stats.steps += steps;
+
+    checkTunnel();
+
+    castPointer();
+    ptr.toolScale = Math.max(0.55, Math.min(1.15, cam.r / 170));      // 工具跟著相機遠近縮放
+    tools.update(dt, ptr);
+    ptr.pressed = false;
+    updateBadges();
+    look.update(clock);
+    if (toastTimer > 0) { toastTimer -= dt; if (toastTimer <= 0) toastEl.classList.remove('show'); }
+
+    renderer.render(scene, camera);
+    fpsAcc += dt; fpsN++;
+    if (fpsAcc > 0.5) {
+      stats.fps = fpsN / fpsAcc; fpsAcc = 0; fpsN = 0;
+      if (debugEl) debugEl.textContent = 'fps ' + stats.fps.toFixed(0) + '  模擬 ' + stats.simMs.toFixed(2) + 'ms  網格 ' + stats.meshMs.toFixed(2) +
+        'ms  醒著 ' + stats.awake + ' 區塊  draw ' + renderer.info.render.calls;
+    }
+  }
+  function updateBadges() {
+    const st = tools.state;
+    const m = toolBtn.bucket.querySelector('.meter > i');
+    m.style.height = (100 * st.water / tools.BUCKET_CAP).toFixed(0) + '%';
+    toolBtn.shovel.classList.toggle('loaded', st.load.mass > 0);
+  }
+  requestAnimationFrame(frame);
+
+  /* ---------- 給測試用的把手（e2e、探針） ---------- */
+  const v = new THREE.Vector3();
+  window.__sand = {
+    version: VERSION, world, sim, tools, camera, stats, scene, renderer,
+    pickTool, pickMold,
+    /* 相機轉到某個角度、看網格的某一點（探針、截圖用） */
+    setCam(theta, phi, r, tx, tz) {
+      cam.goal.theta = theta; cam.goal.phi = phi; cam.goal.r = r;
+      if (tx != null) cam.target.set(tx - NX / 2, cam.target.y, tz - NZ / 2);
+    },
+    /* 畫出來的水：水網格裡「附近有水」（會畫出來）的頂點有幾個 */
+    meshStats() {
+      let waterVisible = 0, sandChunks = 0;
+      for (const m of waterMeshes) if (m && m.visible) { const a = m.geometry.attributes.aWet.array; for (let k = 0; k < a.length; k++) if (a[k] >= 0.08) waterVisible++; }
+      for (const m of sandMeshes) if (m && m.visible) sandChunks++;
+      return { waterVisible, sandChunks };
+    },
+    /* 網格座標 → 螢幕座標（CSS px），e2e 拿來用真的滑鼠點 */
+    screenOf(gx, gy, gz) {
+      v.set(gx - NX / 2, gy, gz - NZ / 2).project(camera);
+      return { x: (v.x + 1) / 2 * innerWidth, y: (1 - v.y) / 2 * innerHeight };
+    },
+    ready: true,
+  };
+}
+
+function showError(s) {
+  const e = document.getElementById('err');
+  e.textContent = s; e.hidden = false;
+}
+
+addEventListener('error', (e) => { if (!window.__sand) showError('開場出錯了：' + (e.message || e)); });
+boot();
+})();
