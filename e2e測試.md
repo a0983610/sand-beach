@@ -1,7 +1,7 @@
 # e2e 測試 · sand-beach
 
 > 狀態：**模擬層**（`tests/sim.test.cjs`，M1～M15、G1～G3）、**e2e 層**（`tests/e2e.cjs`，E1～E14）都已實作。加功能就在這份加案例。
-> 為什麼這樣設計：見 開發筆記 D007、D008。
+> 為什麼這樣設計：見 開發筆記 D007、D008；e2e 分兩檔見 D023。
 
 ## 分兩層
 
@@ -16,14 +16,31 @@ e2e 只驗「畫面、滑鼠 ↔ 模擬」接不接得起來，還有雙擊開�
 ## 跑法
 
 ```
-node tests/sim.test.cjs     模擬層，約 3 秒
-node tests/e2e.cjs          e2e 整輪，約 1 分半（2026-12-14 量 96 秒，E10～E14 加起來約 70 秒）
+node tests/sim.test.cjs              模擬層，約 3 秒（不分級，每次全跑）
+node tests/e2e.cjs --tier commit     e2e 快速檔，約 35 秒：commit 前跑這個
+node tests/e2e.cjs                   e2e 完整檔（預設），約 1 分半
 ```
 
-改完先跑模擬層，過了再跑 e2e；兩個都過才 commit（D012）。
-全部通過 exit 0，有失敗 exit 1，測試自己壞掉 exit 2。
+全部通過 exit 0，有失敗 exit 1，測試自己壞掉 exit 2（`--tier` 打錯也是 2）。
 從 PowerShell 跑看到中文亂碼，先 `[Console]::OutputEncoding = [Text.Encoding]::UTF8` 再跑。
-整輪變慢（超過一分鐘）再來分級，在那之前不分。
+
+### 分兩檔（見 D023）
+
+| 檔 | 跑哪些 | 條數 | 實測（2026-12-14） |
+|---|---|---|---|
+| `--tier commit` | 扣掉 E10 耙子、E11 篩子、E14 存檔 | 22 | 34 秒 |
+| 預設（完整） | 全部 | 31 | 94～96 秒 |
+
+**什麼時候跑哪一檔**：
+1. 改完先跑模擬層，過了再跑 `--tier commit`；兩個都過就可以 commit（D012）。
+2. 這次改動碰到被扣掉的那幾條守的功能，commit 前改跑**完整檔**：
+   耙子（`rake`、`tools.js` 的耙子）、篩子（`sprinkle`、`tools.js` 的篩子、舀沙動畫）、存檔（`snapshot`／`restore`、`main.js` 的存檔那段、`index.html` 的存檔面板）。
+   滑鼠、主迴圈、動畫這些大家共用的路徑，快速檔的 E4～E8、E12、E13 都會走到，不用為了它們跑完整檔。
+
+**被扣掉的條件**：一條要 10 秒以上、規則模擬層已經守著（每次都跑）、e2e 這條只驗接線，只在動到那個功能時才會壞。
+以後新加的 e2e 預設放快速檔；要扣掉就照這個條件，把編號加進 `tests/e2e.cjs` 的 `FULL_ONLY`，
+本體包在 `if (run('E1x', '名稱')) { … }` 裡。**被扣掉的那條宣告的變數不能給別條讀**（跳掉就沒有了），共用的小工具寫在外面。
+快速檔又超過一分鐘，就再量一次逐條秒數重分。
 
 Playwright 不另外裝：沿用 block-builders `tools/e2e-3d.cjs` 裡 `loadPlaywright()` 的找法
 （全域 `@playwright/mcp`、`@playwright/cli` 附的 playwright），見 D008。
