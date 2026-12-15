@@ -551,6 +551,47 @@ for (const id of Object.keys(sim.MOLDS)) {
   ok('M21', '對照：中間沒有隧道，B 一滴水都沒有、A 還在 19.4 以上（水不會穿過沙）', bWater === 0 && c.a > 19.4, 'B 的水 ' + bWater + '、A ' + c.a.toFixed(2));
 }
 
+/* M22 玩的範圍放大到 256×256（D038）：地形照原本 128×128 網格的座標算，中間靠海那一塊（x 64～191、z 128～255）跟原本每一格都一樣；
+   網格外的地形（baseH）也對得上；大網格的初始沙灘也是靜的；原本 128×128 的存檔讀得進來，貼在那一塊、其他地方是一開始的沙灘 */
+{
+  const big = sim.createWorld({ nx: 256, nz: 256 }), small = sim.createWorld();
+  sim.initBeach(big); sim.initBeach(small);
+  let diff = 0;
+  for (let y = 0; y < small.NY; y++) for (let z = 0; z < 128; z++) for (let x = 0; x < 128; x++) {
+    const i = idx(small, x, y, z), j = idx(big, x + 64, y, z + 128);
+    if (small.D[i] !== big.D[j] || small.W[i] !== big.W[j] || small.F[i] !== big.F[j] || small.S[i] !== big.S[j]) diff++;
+  }
+  let hdiff = 0;
+  for (const [x, z] of [[-20, 30], [140, 200], [-40, -40], [60, 140], [10, 127]]) hdiff = Math.max(hdiff, Math.abs(sim.baseH(big, x + 64, z + 128) - sim.baseH(small, x, z)));
+  ok('M22', '256×256 的中間靠海那一塊跟 128×128 每一格都一樣（沙、濕度、壓實、支撐），網格外的地形也一樣', diff === 0 && hdiff === 0, diff + ' 格不一樣、地形最多差 ' + hdiff);
+  const before = big.D.slice();
+  big.awake.fill(12);
+  for (let k = 0; k < 40; k++) sim.step(big);
+  let moved = 0; for (let i = 0; i < big.N; i++) if (big.D[i] !== before[i]) moved++;
+  ok('M22', '256×256 的初始沙灘全部叫醒跑 40 步，沒有一格動、會睡著', moved === 0 && sim.awakeCount(big) === 0, moved + ' 格動了、' + sim.awakeCount(big) + ' 個區塊醒著');
+  // 舊存檔：128×128 挖一鏟、倒水、還在流的時候存起來，讀進 256×256
+  const r = sim.dig(small, 50, sim.surfaceY(small, 50, 60), 60, 0, -1, 0, 4.3);
+  sim.dump(small, 70, sim.surfaceY(small, 70, 60) + 1, 60, r.mass, r.wet);
+  sim.pour(small, 60, 22, 100, 255 * 20);
+  for (let k = 0; k < 10; k++) sim.step(small);
+  const snap = sim.snapshot(small);
+  const fresh = sim.createWorld({ nx: 256, nz: 256 }); sim.initBeach(fresh);
+  const got = sim.restore(big, snap);
+  let inside = 0, outside = 0;
+  for (let y = 0; y < big.NY; y++) for (let z = 0; z < 256; z++) for (let x = 0; x < 256; x++) {
+    const j = idx(big, x, y, z), inReg = x >= 64 && x < 192 && z >= 128;
+    if (inReg) { const i = idx(small, x - 64, y, z - 128); if (small.D[i] !== big.D[j] || small.W[i] !== big.W[j] || small.A[i] !== big.A[j] || small.S[i] !== big.S[j] || small.F[i] !== big.F[j]) inside++; }
+    else if (fresh.D[j] !== big.D[j] || fresh.A[j] !== big.A[j] || fresh.W[j] !== big.W[j]) outside++;
+  }
+  let awakeOk = true;
+  for (let cy = 0; cy < small.CY; cy++) for (let cz = 0; cz < small.CZ; cz++) for (let cx = 0; cx < small.CX; cx++) {
+    if (small.awake[(cy * small.CZ + cz) * small.CX + cx] !== big.awake[(cy * big.CZ + cz + 8) * big.CX + cx + 4]) awakeOk = false;
+  }
+  ok('M22', '128×128 的存檔讀進 256×256：貼在中間靠海那一塊（每一格、醒著的區塊都一樣），其他地方是一開始的沙灘',
+     got && got.ox === 64 && got.oz === 128 && inside === 0 && outside === 0 && awakeOk && sim.awakeCount(small) > 0,
+     JSON.stringify(got) + '、那一塊 ' + inside + ' 格不一樣、外面 ' + outside + ' 格不一樣、醒著的區塊' + (awakeOk ? '一樣' : '不一樣'));
+}
+
 /* G1 平地的網格：頂點都在沙面（base）上、法線朝上 */
 {
   const w = flatWorld(0, 0);

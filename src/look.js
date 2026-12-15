@@ -54,10 +54,10 @@ function waterMaterial(uTime, sea) {
   return m;
 }
 
-/* 地形公式寫成 GLSL（跟 sim.js 的 baseH 一樣，海的深淺、浪花要用） */
+/* 地形公式寫成 GLSL（跟 sim.js 的 baseH 一樣，海的深淺、浪花要用）；座標一樣先換成原本 128×128 網格的座標（D038） */
 function baseHGlsl(w) {
   const f = (v) => v.toFixed(4);
-  return 'float baseH(vec2 g){ float h = ' + f(w.base) + '; float zz = g.y - ' + f(w.NZ - 34) + '; if (zz > 0.0) h -= zz * 0.2;' +
+  return 'float baseH(vec2 g){ g -= vec2(' + f((w.NX - 128) / 2) + ', ' + f(w.NZ - 128) + '); float h = ' + f(w.base) + '; float zz = g.y - ' + f(128 - 34) + '; if (zz > 0.0) h -= zz * 0.2;' +
     ' h += 0.9 * sin(g.x * 0.061 + 1.3) * sin(g.y * 0.047 + 0.4) + 0.5 * sin(g.x * 0.13 + g.y * 0.09);' +
     ' return max(h, ' + f(w.seaY - 14) + '); }';
 }
@@ -81,7 +81,10 @@ function build(renderer, scene, world, sim) {
   sun.castShadow = true;
   sun.shadow.mapSize.set(2048, 2048);
   const sc = sun.shadow.camera;
-  sc.left = -95; sc.right = 95; sc.top = 95; sc.bottom = -95; sc.near = 20; sc.far = 400;
+  // 影子的範圍蓋住整個玩的範圍再多 30 格（原本 128 格時 ±95；網格放大之後跟著放大，見 D038）。
+  // near 1：範圍角落蓋高的城堡離太陽比較近，20 會被切掉
+  const shR = Math.max(world.NX, world.NZ) / 2 + 31;
+  sc.left = -shR; sc.right = shR; sc.top = shR; sc.bottom = -shR; sc.near = 1; sc.far = 400;
   sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.5; sun.shadow.radius = 3;
   scene.add(sun, sun.target);
 
@@ -299,6 +302,10 @@ function shadowed(o) { o.traverse(m => { if (m.isMesh) { m.castShadow = true; m.
 function addProps(scene, w, sim, rnd) {
   const NX = w.NX, NZ = w.NZ;
   const groundY = (x, z) => sim.baseH(w, x + NX / 2, z + NZ / 2);
+  // 下面的位置是照原本 128×128 的網格（世界座標 ±64、靠海那邊 z = 64）擺在外面的。網格放大之後（D038），
+  // 先移到同一塊地形上，在原本範圍左右、內陸那邊外面的，再往外推放大的那一段，才不會擺進玩的範圍裡
+  const ex = (NX - 128) / 2, ez = NZ - 128;
+  const out = (x, z) => [x < -64 ? x - ex : x > 64 ? x + ex : x, z + NZ / 2 - 64 - (z < -64 ? ez : 0)];
 
   // 陽傘
   {
@@ -320,7 +327,8 @@ function addProps(scene, w, sim, rnd) {
     knob.position.y = 28.3;
     g.add(canopy, pole, knob);
     g.rotation.z = 0.12;
-    g.position.set(-92, groundY(-92, -26) - 1, -26);
+    const [ux, uz] = out(-92, -26);
+    g.position.set(ux, groundY(ux, uz) - 1, uz);
     scene.add(shadowed(g));
     // 毛巾
     const towel = new THREE.BoxGeometry(16, 0.5, 30, 1, 1, 10);
@@ -332,7 +340,8 @@ function addProps(scene, w, sim, rnd) {
     }
     towel.setAttribute('color', new THREE.BufferAttribute(tc, 3));
     const tw = new THREE.Mesh(towel.toNonIndexed(), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9 }));
-    tw.position.set(-84, groundY(-84, -14) + 0.1, -14);
+    const [wx, wz] = out(-84, -14);
+    tw.position.set(wx, groundY(wx, wz) + 0.1, wz);
     tw.rotation.y = 0.25;
     tw.receiveShadow = true;
     scene.add(tw);
@@ -349,12 +358,14 @@ function addProps(scene, w, sim, rnd) {
     }
     geo.setAttribute('color', new THREE.BufferAttribute(cc, 3));
     const b = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.3 }));
-    b.position.set(86, groundY(86, 8) + 4.2, 8);
+    const [bx, bz] = out(86, 8);
+    b.position.set(bx, groundY(bx, bz) + 4.2, bz);
     b.rotation.set(0.4, 0.3, 0.2);
     scene.add(shadowed(b));
   }
   // 椰子樹
-  for (const [x, z, s, r] of [[-150, -120, 1, 0.3], [165, -105, 0.9, -0.4], [-210, 30, 1.1, 0.1]]) {
+  for (const [x0, z0, s, r] of [[-150, -120, 1, 0.3], [165, -105, 0.9, -0.4], [-210, 30, 1.1, 0.1]]) {
+    const [x, z] = out(x0, z0);
     const g = new THREE.Group();
     const trunkMat = new THREE.MeshStandardMaterial({ color: 0xb98552, roughness: 0.9 });
     let px = 0, py = 0;
@@ -395,7 +406,8 @@ function addProps(scene, w, sim, rnd) {
   shellGeo.scale(1, 0.55, 0.9);
   const spots = [[-78, 40, 0xff8a5c], [-74, -58, 0xff6f91], [80, 46, 0xffa94d], [72, -74, 0xff8a5c], [-100, 70, 0xffc6d9], [96, -40, 0xfff0e0],
                  [-30, -84, 0xffc6d9], [36, -88, 0xfff0e0], [-110, -70, 0xff8a5c]];
-  spots.forEach(([x, z, c], k) => {
+  spots.forEach(([x0, z0, c], k) => {
+    const [x, z] = out(x0, z0);
     const isStar = k % 2 === 0;
     const m = new THREE.Mesh(isStar ? starGeo : shellGeo, plastic(c, 0.55));
     m.position.set(x, groundY(x, z) + (isStar ? 0.6 : 0), z);

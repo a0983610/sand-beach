@@ -5,7 +5,7 @@
 (function () {
 'use strict';
 
-const VERSION = '0.7.0';     // 版本號只放這裡，每次 commit 都跳（見 開發筆記 D012）
+const VERSION = '0.8.0';     // 版本號只放這裡，每次 commit 都跳（見 開發筆記 D012）
 const SIM_HZ = 90;               // 模擬一秒跑幾步（沙一步最多掉一格）
 const MESH_BUDGET_MS = 7;        // 一幀最多花多久重建網格
 
@@ -20,7 +20,8 @@ function boot() {
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(38, innerWidth / innerHeight, 1, 3000);
   const sim = SandSim;
-  const world = sim.createWorld();
+  // 玩的範圍 256×256 格（原本 128×128，畫面上一大片沙灘不能玩，見 開發筆記 D038）。地形照原本那張的座標算，中間靠海那一塊跟原本一樣
+  const world = sim.createWorld({ nx: 256, nz: 256 });
   sim.initBeach(world);
   const NX = world.NX, NZ = world.NZ;
   const look = Look.build(renderer, scene, world, sim);
@@ -72,14 +73,16 @@ function boot() {
   }
 
   /* ---------- 相機：繞著沙灘中間轉；右鍵拖曳轉、滾輪拉近拉遠 ---------- */
+  // 一開始看的地方：離海邊的距離跟原本一樣（網格放大是往兩邊、往內陸加，D038）
   const cam = { theta: Math.PI + 0.35, phi: 0.98, r: 178, goal: { theta: Math.PI + 0.35, phi: 0.98, r: 178 },
-                target: new THREE.Vector3(0, 16, 4) };
+                target: new THREE.Vector3(0, 16, 4 + NZ / 2 - 64) };
   const fwd = new THREE.Vector3();
   function placeCamera(dt) {
     const k = Math.min(1, dt * 9);
     cam.theta += (cam.goal.theta - cam.theta) * k;
     cam.phi += (cam.goal.phi - cam.phi) * k;
     cam.r += (cam.goal.r - cam.r) * k;
+    keepIn();                                          // 拉遠的時候看的地方跟著往中間收
     const s = Math.sin(cam.phi);
     camera.position.set(cam.target.x + cam.r * s * Math.sin(cam.theta), cam.target.y + cam.r * Math.cos(cam.phi), cam.target.z + cam.r * s * Math.cos(cam.theta));
     camera.lookAt(cam.target);
@@ -87,14 +90,22 @@ function boot() {
   }
   const turn = (d) => { cam.goal.theta += d; };
   const tilt = (d) => { cam.goal.phi = Math.max(0.38, Math.min(1.28, cam.goal.phi + d)); };
-  const zoom = (f) => { cam.goal.r = Math.max(70, Math.min(320, cam.goal.r * f)); };
-  /* WASD 移動看的地方（見 D022）：照畫面的方向走（W 往畫面裡面、D 往右），拉得越遠走得越快；最多走到沙灘外 10 格 */
-  const clamp = (v, a) => Math.max(-a, Math.min(a, v));
+  // 最遠 260：整個玩的範圍（256 格寬）剛好看得完，再遠就只是多看到範圍外的沙灘（原本 320，D038）
+  const zoom = (f) => { cam.goal.r = Math.max(70, Math.min(260, cam.goal.r * f)); };
+  /* WASD 移動看的地方（見 D022）：照畫面的方向走（W 往畫面裡面、D 往右），拉得越遠走得越快。
+     看的地方離範圍邊至少「拉多遠 × 0.45」（大約是畫面左右邊剛好到範圍邊），畫面上才不會一大片範圍外的沙灘；
+     靠海那邊外面是海，可以走到離海邊 16 格（見 D038；原本最多走到沙灘外 10 格） */
+  function keepIn() {
+    const m = cam.r * 0.45, hx = Math.max(0, NX / 2 - m);
+    cam.target.x = Math.max(-hx, Math.min(hx, cam.target.x));
+    cam.target.z = Math.max(Math.min(-NZ / 2 + m, NZ / 2 - 16), Math.min(NZ / 2 - 16, cam.target.z));
+  }
   function pan(mx, mz, dt) {
     const sp = cam.r * 0.4 * dt / Math.hypot(mx, mz);
     // fwd 是從看的地方指向相機（水平），畫面右邊是 (fwd.z, 0, -fwd.x)
-    cam.target.x = clamp(cam.target.x + (fwd.z * mx + fwd.x * mz) * sp, NX / 2 + 10);
-    cam.target.z = clamp(cam.target.z + (-fwd.x * mx + fwd.z * mz) * sp, NZ / 2 + 10);
+    cam.target.x += (fwd.z * mx + fwd.x * mz) * sp;
+    cam.target.z += (-fwd.x * mx + fwd.z * mz) * sp;
+    keepIn();
   }
   placeCamera(1);
 
@@ -380,10 +391,13 @@ function boot() {
     st.load.mass = t.load.mass; st.load.wet = t.load.wet;
     st.sieve.mass = t.sieve.mass; st.sieve.wet = t.sieve.wet;
     st.big.mass = t.big ? t.big.mass : 0; st.big.wet = t.big ? t.big.wet : 0;
-    props.setAll(rec.props || []);
+    // 範圍放大之前的存檔（D038）：格子貼在中間靠海那一塊（ok.ox、ok.oz），小東西（網格座標）跟著移；
+    // 相機是世界座標（以網格中間為原點）：左右不用動，前後移 oz / 2
+    props.setAll((rec.props || []).map(p => Object.assign({}, p, { x: p.x + ok.ox, z: p.z + ok.oz })));
     // 相機直接跳過去（不慢慢轉，不然轉過好幾圈的會一直轉）
     cam.theta = cam.goal.theta = c.theta; cam.phi = cam.goal.phi = c.phi; cam.r = cam.goal.r = c.r;
-    cam.target.x = c.tx; cam.target.z = c.tz;
+    cam.target.x = c.tx; cam.target.z = c.tz + ok.oz / 2;
+    cam.goal.r = Math.min(cam.goal.r, 260);
     savesEl.classList.remove('show');
     toast('拿出來了，繼續玩吧！', 2.5);
   }

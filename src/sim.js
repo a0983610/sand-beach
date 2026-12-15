@@ -55,11 +55,15 @@ function createWorld(opt) {
   };
 }
 
-/* ---------- 地形：網格裡的初始沙面、網格外的沙灘都用這一支（接縫才對得上） ---------- */
+/* ---------- 地形：網格裡的初始沙面、網格外的沙灘都用這一支（接縫才對得上） ----------
+   座標先換成「原本 128×128 那張網格」的座標（左右置中、靠海那邊對齊，見 開發筆記 D038）：
+   網格放大時，中間靠海那一塊的地形跟原本一模一樣，舊存檔貼得回去；look.js 的 GLSL 版（baseHGlsl）跟著一樣換 */
+const REF = 128;
 function baseH(w, x, z) {
   if (w.flat) return w.base;
+  x -= (w.NX - REF) / 2; z -= w.NZ - REF;
   let h = w.base;
-  const zz = z - (w.NZ - 34);
+  const zz = z - (REF - 34);
   if (zz > 0) h -= zz * 0.2;                  // 靠海那一側慢慢低下去
   h += 0.9 * Math.sin(x * 0.061 + 1.3) * Math.sin(z * 0.047 + 0.4) + 0.5 * Math.sin(x * 0.13 + z * 0.09);
   return Math.max(h, w.seaY - 14);
@@ -1154,15 +1158,35 @@ function snapshot(w) {
   for (const a of snapArrays(w)) { out.set(a, o); o += a.length; }
   return out;
 }
-/* 讀回來：格式、大小對不上就回 false，格子一格都不動 */
+/* 讀回來：格式、大小對不上就回 false，格子一格都不動；讀得進來回 { ox, oz }（貼在網格的哪裡）。
+   比現在的網格小的存檔（玩的範圍放大之前存的 128×128，見 開發筆記 D038）：照地形的對法（baseH）貼在中間靠海那一塊，
+   其他地方是一開始的沙灘。main.js 拿 ox、oz 把相機、小東西移過去 */
 function restore(w, b) {
-  if (!b || b.length !== SNAP_HEAD + w.N * 5 + w.awake.length) return false;
-  if (b[0] !== 0x53 || b[1] !== 0x42 || b[2] !== SNAP_VER) return false;
-  if ((b[4] | b[5] << 8) !== w.NX || (b[6] | b[7] << 8) !== w.NY || (b[8] | b[9] << 8) !== w.NZ) return false;
-  let o = SNAP_HEAD;
-  for (const a of snapArrays(w)) { a.set(b.subarray(o, o + a.length)); o += a.length; }
+  if (!b || b.length < SNAP_HEAD || b[0] !== 0x53 || b[1] !== 0x42 || b[2] !== SNAP_VER) return false;
+  const nx = b[4] | b[5] << 8, ny = b[6] | b[7] << 8, nz = b[8] | b[9] << 8;
+  if (ny !== w.NY || nx > w.NX || nz > w.NZ || nx % CH || nz % CH || (w.NX - nx) % (2 * CH)) return false;
+  const n = nx * ny * nz, cx = nx / CH, cz = nz / CH, chunks = cx * w.CY * cz;
+  if (b.length !== SNAP_HEAD + n * 5 + chunks) return false;
+  const ox = (w.NX - nx) / 2, oz = w.NZ - nz;
+  if (ox === 0 && oz === 0) {
+    let o = SNAP_HEAD;
+    for (const a of snapArrays(w)) { a.set(b.subarray(o, o + a.length)); o += a.length; }
+  } else {
+    initBeach(w);
+    let o = SNAP_HEAD;
+    for (const a of snapArrays(w).slice(0, 5)) {
+      for (let y = 0; y < ny; y++) for (let z = 0; z < nz; z++) {
+        const s = o + (y * nz + z) * nx;
+        a.set(b.subarray(s, s + nx), (y * w.NZ + z + oz) * w.NX + ox);
+      }
+      o += n;
+    }
+    for (let y = 0; y < w.CY; y++) for (let z = 0; z < cz; z++) for (let x = 0; x < cx; x++) {
+      w.awake[(y * w.CZ + z + oz / CH) * w.CX + x + ox / CH] = b[o + (y * cz + z) * cx + x];
+    }
+  }
   w.dirty.fill(1); w.wdirty.fill(1);
-  return true;
+  return { ox, oz };
 }
 
 /* ---------- 上一步（見 開發筆記 D026）----------

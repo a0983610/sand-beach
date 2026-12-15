@@ -72,7 +72,8 @@ function create(ctx) {
     const obj = makeCrab();
     obj.traverse(o => { if (o.isMesh) o.castShadow = true; });
     scene.add(obj);
-    const x = 20 + k * 40 + rnd(-8, 8), z = rnd(98, 116);
+    // 出生在一開始看得到的海邊（照原本 128×128 網格的位置，網格放大後跟著海邊、中間移，D038）
+    const x = (NX - 128) / 2 + 20 + k * 40 + rnd(-8, 8), z = NZ - 128 + rnd(98, 116);
     crabs.push({ obj, x, z, y: heightAt(x, z), yaw: rnd(-1, 1), state: 'idle', t: rnd(0.5, 2), tx: x, tz: z,
                  phase: rnd(0, 6), sink: 0, hop: null, hole: null });
   }
@@ -176,8 +177,8 @@ function create(ctx) {
         c.obj.rotation.y = c.yaw + Math.sin(c.phase * 0.15) * 0.4;
         continue;
       }
-      // 浪來了：往岸上跑（躲在洞裡的也跳出來跑）
-      if (waveUp && c.state !== 'flee' && c.state !== 'hop' && c.z > 60) {
+      // 浪來了：離海邊 68 格以內的往岸上跑（躲在洞裡的也跳出來跑）；照海邊算，網格放大也一樣（D038）
+      if (waveUp && c.state !== 'flee' && c.state !== 'hop' && c.z > NZ - 68) {
         if (c.state === 'hide') { popOut(c); }
         else { goTo(c, 'flee', c.x + rnd(-10, 10), c.z - rnd(30, 45)); c.hole = null; }
       }

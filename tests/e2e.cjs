@@ -65,24 +65,30 @@ async function main() {
     page.on('pageerror', e => errors.push(e.message));
     page.on('console', m => { if (m.type() === 'error') errors.push('console: ' + m.text()); });
 
+    /* 座標：測試裡寫的網格座標都是「原本 128×128 那張網格」的座標。玩的範圍放大之後（D038），那一塊在大網格的
+       (OX, OZ) 起（左右置中、靠海那邊對齊，地形一模一樣），所以 screenAt、clickAt、colH 這些都會加上 OX、OZ；
+       頁面裡直接寫數字的地方，自己用 (NX - 128) / 2、NZ - 128 算同樣的位移。從頁面讀出來的座標（螃蟹、洞）是大網格的真座標，用 …Raw */
+    let OX = 0, OZ = 0;
     /* 共用：網格座標 (gx, gz) 那一點的沙面在螢幕哪裡；真的滑鼠移過去 */
-    const screenAt = (gx, gz) => page.evaluate(([gx, gz]) => {
+    const screenAtRaw = (gx, gz) => page.evaluate(([gx, gz]) => {
       const w = __sand.world, h = __sand.sim.raycast(w, gx, 60, gz, 0, -1, 0, 200, true);
       return __sand.screenOf(gx, h ? h.y : 20, gz);
     }, [gx, gz]);
+    const screenAt = (gx, gz) => screenAtRaw(gx + OX, gz + OZ);
     const waitIdle = () => page.waitForFunction(() => !__sand.tools.state.anim, null, { timeout: 20000 });
-    async function clickAt(gx, gz) {
-      const p = await screenAt(gx, gz);
+    async function clickAtRaw(gx, gz) {
+      const p = await screenAtRaw(gx, gz);
       await page.mouse.move(p.x, p.y); await page.waitForTimeout(120);
       await page.mouse.down(); await page.waitForTimeout(60); await page.mouse.up();
       await page.waitForTimeout(150); await waitIdle(); await page.waitForTimeout(100);
     }
+    const clickAt = (gx, gz) => clickAtRaw(gx + OX, gz + OZ);
     const totals = () => page.evaluate(() => __sand.sim.totals(__sand.world));
     const colH = (gx, gz) => page.evaluate(([gx, gz]) => {
       const w = __sand.world; let s = 0;
       for (let y = 0; y < w.NY; y++) s += w.D[(y * w.NZ + gz) * w.NX + gx];
       return s / 255 - 0.5;
-    }, [gx, gz]);
+    }, [gx + OX, gz + OZ]);
 
     /* ---------- E1 環境（D003、D009）----------
        雙擊開的條件（file://）載得起來；WebGL2；浮點 render target 寫進去讀回來一樣（之後要用 GPU 算水時用得到）。
@@ -96,6 +102,7 @@ async function main() {
     const WRITE = [1.375, -2.5, 1000.25, 0.125];
     await page.goto(fileUrl('index.html'));
     await page.waitForFunction(() => window.__sand && window.__sand.ready, null, { timeout: 60000 });
+    [OX, OZ] = await page.evaluate(() => [(__sand.world.NX - 128) / 2, __sand.world.NZ - 128]);
     const env = await page.evaluate(write => {
       const r = { rev: THREE.REVISION, ver: __sand.version, verText: document.getElementById('ver').textContent,
                   tools: document.querySelectorAll('#toolbar .tbtn').length, molds: document.querySelectorAll('#molds .mbtn[data-mold]').length };
@@ -183,9 +190,9 @@ async function main() {
     ok('E6', '倒出去的水到了沙灘上（地上有水，或沙變濕）', t6.water > 0 || w1 > w0, '地上的水 ' + t6.water + '、濕度總和 +' + (w1 - w0));
     // 點海：找一個看得到的海面點（網格外、地形在海平面以下）
     const sea = await page.evaluate(() => {
-      const w = __sand.world;
+      const w = __sand.world, gx = 64 + (w.NX - 128) / 2;
       for (let gz = w.NZ + 12; gz < w.NZ + 80; gz += 4) {
-        if (__sand.sim.baseH(w, 64, gz) < w.seaY - 1) { const p = __sand.screenOf(64, w.seaY, gz); if (p.y > 30 && p.y < 760) return p; }
+        if (__sand.sim.baseH(w, gx, gz) < w.seaY - 1) { const p = __sand.screenOf(gx, w.seaY, gz); if (p.y > 30 && p.y < 760) return p; }
       }
       return null;
     });
@@ -200,7 +207,7 @@ async function main() {
     /* ---------- E7 小手：在沙堆上按住，沙被拍實（壓實變大） ---------- */
     console.log('E7 小手');
     await page.click('#toolbar .tbtn[data-tool="hand"]');
-    const firm = () => page.evaluate(() => { const w = __sand.world; let s = 0; for (let y = 0; y < w.NY; y++) for (let z = 34; z < 47; z++) for (let x = 34; x < 47; x++) s += w.F[(y * w.NZ + z) * w.NX + x]; return s; });
+    const firm = () => page.evaluate(() => { const w = __sand.world, OX = (w.NX - 128) / 2, OZ = w.NZ - 128; let s = 0; for (let y = 0; y < w.NY; y++) for (let z = 34 + OZ; z < 47 + OZ; z++) for (let x = 34 + OX; x < 47 + OX; x++) s += w.F[(y * w.NZ + z) * w.NX + x]; return s; });
     const f0 = await firm();
     const hp = await screenAt(40, 40);
     await page.mouse.move(hp.x, hp.y); await page.waitForTimeout(120);
@@ -212,7 +219,7 @@ async function main() {
     /* ---------- E8 整平沙灘：先問一次，按「整平」回到一開始的沙灘 ---------- */
     console.log('E8 整平');
     const init = await page.evaluate(() => {
-      const w = __sand.sim.createWorld(); __sand.sim.initBeach(w); return __sand.sim.totals(w).sand;
+      const w = __sand.sim.createWorld({ nx: __sand.world.NX, nz: __sand.world.NZ }); __sand.sim.initBeach(w); return __sand.sim.totals(w).sand;
     });
     await page.click('#btnReset');
     const asked = await page.evaluate(() => !document.getElementById('confirm').hidden);
@@ -227,7 +234,7 @@ async function main() {
       let s = 0, p = null;
       for (let z = z0; z <= z1; z++) { const h = __sand.sim.surfaceY(__sand.world, gx, z); if (p != null) s += Math.abs(h - p); p = h; }
       return s;
-    }, [gx, z0, z1]);
+    }, [gx + OX, z0 + OZ, z1 + OZ]);
     async function drag(x0, z0, x1, z1) {
       let p = await screenAt(x0, z0);
       await page.mouse.move(p.x, p.y); await page.waitForTimeout(120); await page.mouse.down();
@@ -256,7 +263,7 @@ async function main() {
       const sv = await page.evaluate(() => __sand.tools.state.sieve.mass);
       const ss1 = (await totals()).sand;
       ok('E11', '點沙子舀一篩：沙少掉的量＝篩子裡的量', sv > 255 * 20 && ss0 - ss1 === sv, '篩子裡 ' + sv + '、少了 ' + (ss0 - ss1));
-      const area = () => page.evaluate(() => { const a = []; for (let z = 34; z <= 54; z++) for (let x = 70; x <= 90; x++) a.push(__sand.sim.surfaceY(__sand.world, x, z)); return a; });
+      const area = () => page.evaluate(() => { const w = __sand.world, OX = (w.NX - 128) / 2, OZ = w.NZ - 128, a = []; for (let z = 34; z <= 54; z++) for (let x = 70; x <= 90; x++) a.push(__sand.sim.surfaceY(w, x + OX, z + OZ)); return a; });
       const h0s = await area();
       const sp = await screenAt(80, 44);
       await page.mouse.move(sp.x, sp.y); await page.waitForTimeout(150);
@@ -305,7 +312,7 @@ async function main() {
     await holdKey('e', 400);
     const c4 = await camNow();
     ok('E13', 'Q 往左轉、E 往右轉（跟 ↺、↻ 一樣）', c3.th > c2.th + 0.05 && c4.th < c3.th - 0.05, 'θ ' + c2.th.toFixed(2) + ' → ' + c3.th.toFixed(2) + ' → ' + c4.th.toFixed(2));
-    await page.evaluate(() => __sand.setCam(Math.PI + 0.35, 0.98, 178, 64, 68));   // 放回開場的位置，後面才點得到
+    await page.evaluate(() => { const w = __sand.world; __sand.setCam(Math.PI + 0.35, 0.98, 178, 64 + (w.NX - 128) / 2, 68 + w.NZ - 128); });   // 放回開場的位置，後面才點得到
     await page.waitForTimeout(800);
 
     /* 共用：整張格子（D、W、F、S、A）＋鏟子裡的沙算一個指紋，比「一格不差」 */
@@ -373,7 +380,7 @@ async function main() {
       await clickAt(46, 76);
       await page.click('#decos .mbtn[data-deco="shell"]');
       await clickAt(54, 76);
-      const pr0 = await page.evaluate(() => ({ list: __sand.props.list(), surf: __sand.sim.surfaceY(__sand.world, 46, 76) }));
+      const pr0 = await page.evaluate(() => { const w = __sand.world; return { list: __sand.props.list(), surf: __sand.sim.surfaceY(w, 46 + (w.NX - 128) / 2, 76 + w.NZ - 128) }; });
       const flag0 = pr0.list.find(p => p.k === 'flag');
       ok('E18', '點沙灘：插了一支小旗子、放了一個貝殼，旗子在沙面上', pr0.list.length === 2 && flag0 && pr0.list.some(p => p.k === 'shell') &&
          Math.abs(flag0.y - pr0.surf) < 1, pr0.list.map(p => p.k + '@' + p.x.toFixed(0) + ',' + p.y.toFixed(1) + ',' + p.z.toFixed(0)).join(' ') + '（沙面 ' + pr0.surf.toFixed(1) + '）');
@@ -438,7 +445,7 @@ async function main() {
         cr.noteHole = (x, y, z) => { const c = orig(x, y, z); __holes.push({ x, z, k: c ? cr.items.indexOf(c) : -1 }); return c; };
         window.__trailT = setInterval(() => __trail.push(cr.items.map(c => c.state).join('/')), 1000);
       });
-      await clickAt(hole.x, hole.z);
+      await clickAtRaw(hole.x, hole.z);                        // 從螃蟹的位置算的，已經是大網格的真座標
       const note = await page.evaluate(() => __holes[__holes.length - 1] || null);
       const crabsAtDig = await page.evaluate(() => __sand.crabs.items.map(c => c.state + '@' + c.x.toFixed(0) + ',' + c.z.toFixed(0)).join(' '));
       const hid = note && note.k >= 0 && await page.waitForFunction(n => { const c = __sand.crabs.items[n.k]; return c.state === 'hide' && Math.hypot(c.x - n.x, c.z - n.z) < 1.5; },
@@ -474,7 +481,7 @@ async function main() {
     ok('E20', '浪最高的時候：海面漲 4 格以上、畫面的海跟著漲、網格靠海 25 排有水', wv2.lv > wv2.seaY + 4 && Math.abs(wv2.sea - wv2.lv) < 0.5 && wv2.near > 500,
        '海面 ' + wv2.lv.toFixed(1) + '（畫的 ' + wv2.sea.toFixed(1) + '）、靠海的水 ' + wv2.near.toFixed(0) + ' 格');
     ok('E20', '浪水跟網格外的海用同一支 shader 畫：最靠海 5 排九成以上交給海（網格邊上不會畫出一塊方的水）', wv2.edge > 0.9, (wv2.edge * 100).toFixed(0) + '%');
-    ok('E20', '螃蟹往岸上跑（或已經在岸上）', wv2.crabs.every(st => st === 'flee' || st === 'hop') || (await page.evaluate(() => __sand.crabs.items.every(c => c.state === 'flee' || c.state === 'hop' || c.z <= 60))), wv2.crabs.join('、'));
+    ok('E20', '螃蟹往岸上跑（或已經在岸上）', wv2.crabs.every(st => st === 'flee' || st === 'hop') || (await page.evaluate(() => __sand.crabs.items.every(c => c.state === 'flee' || c.state === 'hop' || c.z <= __sand.world.NZ - 68))), wv2.crabs.join('、'));
     await page.evaluate(() => { const s = __sand; while (s.world.wave) s.sim.step(s.world); });
     await page.waitForTimeout(400);
     const wv3 = await page.evaluate(() => ({ dis: document.getElementById('btnWave').disabled, wet: __sand.look.wetUpTo, seaY: __sand.world.seaY, sea: __sand.look.seaLevel,
@@ -590,14 +597,69 @@ async function main() {
     await page.keyboard.press('0'); await page.waitForTimeout(150);
     await asleep();
     // z 36 那一排：再靠近玩家的話在畫面最下面，會被工具列擋住（滑鼠點到的是按鈕，不是沙灘）
-    const tr0 = await page.evaluate(() => { const s = __sand.sim, w = __sand.world, a = []; for (let z = 25; z <= 47; z++) a.push(s.surfaceY(w, 64, z)); return { sec: a, sand: s.totals(w).sand, snd: Sound.played['loop:trench'] || 0 }; });
+    const tr0 = await page.evaluate(() => { const s = __sand.sim, w = __sand.world, OX = (w.NX - 128) / 2, OZ = w.NZ - 128, a = []; for (let z = 25; z <= 47; z++) a.push(s.surfaceY(w, 64 + OX, z + OZ)); return { sec: a, sand: s.totals(w).sand, snd: Sound.played['loop:trench'] || 0 }; });
     await drag(40, 36, 90, 36);
     await asleep();
-    const tr1 = await page.evaluate(() => { const s = __sand.sim, w = __sand.world, a = []; for (let z = 25; z <= 47; z++) a.push(s.surfaceY(w, 64, z)); return { sec: a, sand: s.totals(w).sand, snd: Sound.played['loop:trench'] || 0, tool: __sand.tools.state.tool }; });
+    const tr1 = await page.evaluate(() => { const s = __sand.sim, w = __sand.world, OX = (w.NX - 128) / 2, OZ = w.NZ - 128, a = []; for (let z = 25; z <= 47; z++) a.push(s.surfaceY(w, 64 + OX, z + OZ)); return { sec: a, sand: s.totals(w).sand, snd: Sound.played['loop:trench'] || 0, tool: __sand.tools.state.tool }; });
     const trDepth = tr0.sec[11] - tr1.sec[11], trBank = Math.max(...tr1.sec.map((h, k) => h - tr0.sec[k]));
     ok('E23', '按 0 換水道鏟，拖過去：溝中間低下去 1.5 格以上、堤最多高出 2.5 格、沙量不變、有刮沙聲',
        tr1.tool === 'trench' && trDepth > 1.5 && trBank < 2.5 && tr1.sand === tr0.sand && tr1.snd > tr0.snd,
        '中間低了 ' + trDepth.toFixed(2) + '、堤最多高了 ' + trBank.toFixed(2) + '、沙量差 ' + (tr1.sand - tr0.sand));
+
+    /* ---------- E26 玩的範圍放大（D038）：開場的畫面左右兩邊、靠近玩家那邊的沙灘（原本是範圍外畫出來的假地面）點下去挖得起來；
+       按住 A 一直往左走，看的地方停在範圍裡（畫面上不會跑出一大片範圍外的沙灘） ---------- */
+    console.log('E26 玩的範圍');
+    await page.evaluate(() => { const w = __sand.world; __sand.setCam(Math.PI + 0.35, 0.98, 178, 64 + (w.NX - 128) / 2, 68 + w.NZ - 128); });
+    await page.waitForTimeout(600);
+    await page.keyboard.press('1'); await page.waitForTimeout(150);
+    // 畫面上（工具列以上）32×20 個點從鏡頭打射線：打到格子裡的沙、範圍外的沙、還是海
+    const view = await page.evaluate(() => {
+      const T = THREE, ray = new T.Raycaster(), w = __sand.world, OX = (w.NX - 128) / 2, OZ = w.NZ - 128;
+      const bar = document.getElementById('toolbar').getBoundingClientRect().top - 10, pts = [];
+      let inG = 0, outG = 0;
+      for (let j = 0; j < 20; j++) for (let i = 0; i < 32; i++) {
+        const sx = (i + 0.5) / 32 * innerWidth, sy = (j + 0.5) / 20 * innerHeight;
+        if (sy > bar || document.elementFromPoint(sx, sy) !== __sand.renderer.domElement) continue;   // 被按鈕蓋住的點不算（點下去是按鈕）
+        ray.setFromCamera(new T.Vector2(sx / innerWidth * 2 - 1, 1 - sy / innerHeight * 2), __sand.camera);
+        const o = ray.ray.origin, d = ray.ray.direction;
+        const h = __sand.sim.raycast(w, o.x + w.NX / 2, o.y, o.z + w.NZ / 2, d.x, d.y, d.z, 1500, true);
+        if (!h || h.kind === 'sea') continue;
+        if (!h.inGrid) { outG++; continue; }
+        inG++;
+        // 原本範圍外多遠（左右、內陸），挑最遠的去挖。離網格四邊 10 格以內的不挑：挖出來的洞碰到網格邊，
+        // 同一點再點一下射線會穿過洞打到網格外，倒不出來（探針看過：z 250.6 挖完，同一點打到 z 255.5）
+        const away = Math.max(OX - h.x, h.x - (OX + 127), OZ - h.z);
+        if (away > 6 && h.x > 10 && h.x < w.NX - 11 && h.z > 10 && h.z < w.NZ - 11) pts.push({ sx, sy, x: h.x, z: h.z, away });
+      }
+      const left = pts.filter(p => p.x < OX).sort((a, b) => b.away - a.away)[0], right = pts.filter(p => p.x > OX + 127).sort((a, b) => b.away - a.away)[0];
+      return { inG, outG, picks: [left, right].filter(Boolean) };
+    });
+    ok('E26', '開場畫面上的沙灘九成以上在玩的範圍裡（原本約七成）', view.inG / (view.inG + view.outG) > 0.9,
+       (100 * view.inG / (view.inG + view.outG)).toFixed(0) + '%（範圍裡 ' + view.inG + ' 點、範圍外 ' + view.outG + ' 點）');
+    const edgeDig = [];
+    for (const pk of view.picks) {
+      const sx = pk.sx, sy = pk.sy, at = { x: pk.x, z: pk.z, away: pk.away };
+      const s0 = (await totals()).sand;
+      await page.mouse.move(sx, sy); await page.waitForTimeout(120);
+      await page.mouse.down(); await page.waitForTimeout(60); await page.mouse.up();
+      await page.waitForTimeout(150); await waitIdle();
+      const got = await page.evaluate(() => __sand.tools.state.load.mass), s1 = (await totals()).sand;
+      await page.mouse.down(); await page.waitForTimeout(60); await page.mouse.up();     // 倒回去
+      await page.waitForTimeout(150); await waitIdle();
+      edgeDig.push({ at, got, diff: s0 - s1, back: await page.evaluate(() => __sand.tools.state.load.mass) });
+    }
+    ok('E26', '開場畫面左邊、右邊原本範圍外的沙灘（離原本的邊 6 格以上）點下去挖得起來：挖起來的量＝沙灘少掉的，再點一下倒回去',
+       edgeDig.length === 2 && edgeDig.every(e => e.got > 255 * 30 && e.diff === e.got && e.back === 0),
+       edgeDig.map(e => Math.round(e.at.x) + ',' + Math.round(e.at.z) + '（離原本的邊 ' + e.at.away.toFixed(0) + ' 格）挖起 ' + (e.got / 255).toFixed(0) + ' 格').join('、') || '畫面上找不到原本範圍外的沙');
+    // 按住 A（往畫面左邊）走 4 秒：開場的方向，畫面左邊是世界的 +x
+    const x0 = await page.evaluate(() => __sand.cam.target.x);
+    await page.keyboard.down('a'); await page.waitForTimeout(4000); await page.keyboard.up('a');
+    const tgt = await page.evaluate(() => ({ x: __sand.cam.target.x, r: __sand.cam.r, NX: __sand.world.NX }));
+    const lim = tgt.NX / 2 - tgt.r * 0.45;
+    ok('E26', '按住 A 往左走 4 秒：走了一段，停在範圍裡（離邊至少「拉多遠 × 0.45」）', Math.abs(tgt.x - x0) > 10 && Math.abs(tgt.x) <= lim + 0.5,
+       '看的地方 x ' + x0.toFixed(1) + ' → ' + tgt.x.toFixed(1) + '（最多到 ±' + lim.toFixed(1) + '）');
+    await page.evaluate(() => { const w = __sand.world; __sand.setCam(Math.PI + 0.35, 0.98, 178, 64 + (w.NX - 128) / 2, 68 + w.NZ - 128); });
+    await page.waitForTimeout(600);
 
     /* ---------- E24 小手抓東西（D034）：指到貝殼按住拖到別處放開，貝殼跟著走、放開掉回沙上、按上一步回到原處；
        抓小螃蟹：抓著的時候在半空中踢腳，放開掉下來跑掉；放進洞裡會躲起來 ---------- */
@@ -605,7 +667,7 @@ async function main() {
       await page.keyboard.press('2'); await page.waitForTimeout(150);
       const snd0 = await page.evaluate(() => Object.assign({}, Sound.played));
       const sh0 = await page.evaluate(() => {
-        const s = __sand, w = s.world, x = 104, z = 46, y = s.sim.surfaceY(w, x, z);
+        const s = __sand, w = s.world, x = 104 + (w.NX - 128) / 2, z = 46 + w.NZ - 128, y = s.sim.surfaceY(w, x, z);
         const p = s.props.add('shell', x, y, z, 0, 1, 0, 0, 0);
         return { x: p.x, y: p.y, z: p.z, n: s.props.count };
       });
@@ -625,9 +687,11 @@ async function main() {
       await page.keyboard.press('Control+z'); await page.waitForTimeout(200);
       const sh2 = await page.evaluate(() => { const p = __sand.props.items[__sand.props.items.length - 1]; return { x: p.x, z: p.z }; });
       ok('E24', '按上一步：貝殼回到原處', Math.hypot(sh2.x - sh0.x, sh2.z - sh0.z) < 0.01);
-      // 小螃蟹：讓第一隻停在 (100, 70)（測試的擺設），抓起來拖 12 格放開
-      const crabAt = () => page.evaluate(() => { const c = __sand.crabs.items[0]; return { state: c.state, x: c.x, y: c.y, z: c.z, g: __sand.crabs.heightAt(c.x, c.z), scr: __sand.screenOf(c.x, c.y + 2, c.z) }; });
-      await page.evaluate(() => { const c = __sand.crabs.items[0]; c.x = 100; c.z = 70; c.y = __sand.crabs.heightAt(100, 70); c.state = 'idle'; c.t = 99; c.hole = null; });
+      // 小螃蟹：讓第一隻停在 (100, 70)（測試的擺設），抓起來拖 12 格放開。crabAt 回的座標換回原本那張網格的座標（減 OX、OZ）
+      const crabAt = () => page.evaluate(() => { const c = __sand.crabs.items[0], w = __sand.world, OX = (w.NX - 128) / 2, OZ = w.NZ - 128;
+        return { state: c.state, x: c.x - OX, y: c.y, z: c.z - OZ, g: __sand.crabs.heightAt(c.x, c.z), scr: __sand.screenOf(c.x, c.y + 2, c.z) }; });
+      const putCrab = (x, z) => page.evaluate(([x, z]) => { const c = __sand.crabs.items[0]; c.x = x; c.z = z; c.y = __sand.crabs.heightAt(x, z); c.state = 'idle'; c.t = 99; c.hole = null; }, [x + OX, z + OZ]);
+      await putCrab(100, 70);
       await page.waitForTimeout(300);
       let cb = await crabAt();
       await page.mouse.move(cb.scr.x, cb.scr.y); await page.waitForTimeout(250);
@@ -646,7 +710,7 @@ async function main() {
       if (await page.evaluate(() => __sand.tools.state.big.mass > 0)) await clickAt(64, 64);
       await clickAt(110, 88);
       await page.keyboard.press('2'); await page.waitForTimeout(150);
-      await page.evaluate(() => { const c = __sand.crabs.items[0]; c.x = 100; c.z = 80; c.y = __sand.crabs.heightAt(100, 80); c.state = 'idle'; c.t = 99; c.hole = null; });
+      await putCrab(100, 80);
       await page.waitForTimeout(300);
       cb = await crabAt();
       await page.mouse.move(cb.scr.x, cb.scr.y); await page.waitForTimeout(250);
@@ -674,17 +738,17 @@ async function main() {
     /* ---------- E25 小螃蟹碰到小東西（D034）：走路撞到貝殼會把它推開；小石頭推不動，繞過去（不會穿過去） ---------- */
     if (run('E25', '小螃蟹推貝殼')) {
       const res = await page.evaluate(async () => {
-        const s = __sand, w = s.world, h = (x, z) => s.sim.surfaceY(w, x, z);
-        const shell = s.props.add('shell', 40, h(40, 30), 30, 0, 1, 0, 0, 1);
-        const peb = s.props.add('pebble', 40, h(40, 44), 44, 0, 1, 0, 0, 1);
+        const s = __sand, w = s.world, OX = (w.NX - 128) / 2, OZ = w.NZ - 128, h = (x, z) => s.sim.surfaceY(w, x, z);
+        const shell = s.props.add('shell', 40 + OX, h(40 + OX, 30 + OZ), 30 + OZ, 0, 1, 0, 0, 1);
+        const peb = s.props.add('pebble', 40 + OX, h(40 + OX, 44 + OZ), 44 + OZ, 0, 1, 0, 0, 1);
         const [a, b] = [s.crabs.items[1], s.crabs.items[2]];
         // 測試的擺設：兩隻螃蟹從左邊橫著走過去，一隻對著貝殼、一隻對著小石頭
-        Object.assign(a, { x: 30, z: 30, y: s.crabs.heightAt(30, 30), state: 'walk', tx: 52, tz: 30, hole: null, pushed: 0 });
-        Object.assign(b, { x: 30, z: 44, y: s.crabs.heightAt(30, 44), state: 'walk', tx: 52, tz: 44, hole: null, pushed: 0 });
+        Object.assign(a, { x: 30 + OX, z: 30 + OZ, y: s.crabs.heightAt(30 + OX, 30 + OZ), state: 'walk', tx: 52 + OX, tz: 30 + OZ, hole: null, pushed: 0 });
+        Object.assign(b, { x: 30 + OX, z: 44 + OZ, y: s.crabs.heightAt(30 + OX, 44 + OZ), state: 'walk', tx: 52 + OX, tz: 44 + OZ, hole: null, pushed: 0 });
         let minPeb = 99;
         const t0 = performance.now();
         await new Promise(r => { const id = setInterval(() => { minPeb = Math.min(minPeb, Math.hypot(b.x - peb.x, b.z - peb.z)); if (performance.now() - t0 > 4000) { clearInterval(id); r(); } }, 30); });
-        return { shellMoved: Math.hypot(shell.x - 40, shell.z - 30), pushed: a.pushed, minPeb, pebMoved: Math.hypot(peb.x - 40, peb.z - 44), shellOnSand: Math.abs(shell.y - h(Math.round(shell.x), Math.round(shell.z))) };
+        return { shellMoved: Math.hypot(shell.x - 40 - OX, shell.z - 30 - OZ), pushed: a.pushed, minPeb, pebMoved: Math.hypot(peb.x - 40 - OX, peb.z - 44 - OZ), shellOnSand: Math.abs(shell.y - h(Math.round(shell.x), Math.round(shell.z))) };
       });
       ok('E25', '走路撞到貝殼：把貝殼推開（貝殼還貼在沙面上）', res.pushed > 0 && res.shellMoved > 1 && res.shellOnSand < 1, '推了 ' + res.pushed + ' 次、貝殼移了 ' + res.shellMoved.toFixed(1) + ' 格');
       ok('E25', '小石頭推不動、螃蟹不會穿過去（身體 2.6＋石頭 1.6 格）', res.pebMoved === 0 && res.minPeb > 3.9, '最近 ' + res.minPeb.toFixed(2) + ' 格');
