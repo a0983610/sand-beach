@@ -18,9 +18,12 @@ const SIEVE_DIG_R = 4.0;         // 篩子舀一次多大
 const SIEVE_R = 5.5;             // 篩子灑沙的範圍（半徑）
 const SIFT_PER_SEC = 255 * 70;   // 篩子一秒灑多少
 const HOSE_PER_SEC = 255 * 110;  // 水管一秒噴多少（水用不完）
+/* 壓模具的動畫（秒，見 開發筆記 D040）：翻過來 → 扣到地上 → 小手拍兩下 → 提起來（這時候沙灘才真的多出沙） */
+const STAMP = { flip: 0.36, slam: 0.46, pat: 0.82, dur: 1.36 };
 
 const easeOut = t => 1 - (1 - t) * (1 - t);
 const easeIn = t => t * t;
+const smooth = t => t * t * (3 - 2 * t);
 const clamp01 = t => t < 0 ? 0 : t > 1 ? 1 : t;
 
 function outlineMat(thick) {
@@ -197,13 +200,15 @@ function makeHose() {
   return g;
 }
 
-/* ---------- 模具：用 sim 的造型距離做網格（跟壓出來的沙一模一樣），塑膠版＋沙子預覽 ---------- */
+/* ---------- 模具：用 sim 的造型距離做網格（跟壓出來的沙一模一樣），塑膠版＋沙子預覽＋裝在裡面的沙 ----------
+   顏色、濕度照 stamp 壓出來的沙（235）算，裝在模具裡的那塊沙跟壓出來的看起來才一樣（D040） */
 function moldGeometry(sim, mold) {
   const w = sim.createWorld({ nx: 32, ny: 32, nz: 32, flat: true, base: -10 });
   for (let y = 0; y < 32; y++) for (let z = 0; z < 32; z++) for (let x = 0; x < 32; x++) {
     const sd = mold.sd(x - 16, y, z - 16);
     const f = Math.max(0, Math.min(1, 0.5 - sd));
-    w.D[(y * 32 + z) * 32 + x] = Math.round(f * 255);
+    const i = (y * 32 + z) * 32 + x;
+    w.D[i] = Math.round(f * 255); w.W[i] = 235; w.F[i] = 235;
   }
   const zero = { sampleD: () => 0, sampleW: () => 0 };
   const m = SandMesher.createMesher(w);
@@ -214,27 +219,56 @@ function moldGeometry(sim, mold) {
   }
   let nv = 0, ni = 0;
   for (const p of parts) { nv += p.nv; ni += p.ni; }
-  const pos = new Float32Array(nv * 3), nrm = new Float32Array(nv * 3), idx = new Uint32Array(ni);
+  const pos = new Float32Array(nv * 3), nrm = new Float32Array(nv * 3), col = new Float32Array(nv * 3), wet = new Float32Array(nv), idx = new Uint32Array(ni);
   let ov = 0, oi = 0;
   for (const p of parts) {
-    pos.set(p.pos, ov * 3); nrm.set(p.nrm, ov * 3);
+    pos.set(p.pos, ov * 3); nrm.set(p.nrm, ov * 3); col.set(p.col, ov * 3); wet.set(p.wet, ov);
     for (let k = 0; k < p.ni; k++) idx[oi + k] = p.idx[k] + ov;
     ov += p.nv; oi += p.ni;
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   g.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  g.setAttribute('aWet', new THREE.BufferAttribute(wet, 1));
   g.setIndex(new THREE.BufferAttribute(idx, 1));
   return g;
 }
+/* 塑膠殼（D040）：沿法線往外推 SHELL 格包住沙（整個放大的話，城牆的城垛凹進去的地方沙會露出來），
+   把造型的底面拿掉，開口朝上的時候看得到裡面的沙；開口那一圈另外回傳一條曲線，做成圓圓的邊
+   （網格一格一格的，直接拿掉底面的話開口會一鋸一鋸） */
+const SHELL = 0.45;
+function openBottom(geo) {
+  const g = new THREE.BufferGeometry(), p = geo.attributes.position.clone(), n = geo.attributes.normal, ix = geo.index.array, out = [], next = new Map();
+  for (let i = 0; i < p.count; i++) p.setXYZ(i, p.getX(i) + n.getX(i) * SHELL, p.getY(i) + n.getY(i) * SHELL, p.getZ(i) + n.getZ(i) * SHELL);
+  g.setAttribute('position', p); g.setAttribute('normal', n);
+  // 區塊接縫上同一個位置有兩個頂點，用位置當鍵才連得成一圈
+  const key = i => p.getX(i).toFixed(2) + ',' + p.getY(i).toFixed(2) + ',' + p.getZ(i).toFixed(2), bottom = i => p.getY(i) < 0.4 && n.getY(i) < -0.85;
+  for (let k = 0; k < ix.length; k += 3) {
+    const t = [ix[k], ix[k + 1], ix[k + 2]];
+    if (t.some(bottom)) continue;
+    out.push(...t);
+    for (let e = 0; e < 3; e++) {                       // 只有一邊有三角形的邊＝開口
+      const a = key(t[e]), b = key(t[(e + 1) % 3]);
+      if (next.get(b + '|' + a)) next.delete(b + '|' + a); else next.set(a + '|' + b, [a, b]);
+    }
+  }
+  g.setIndex(out);
+  const to = new Map([...next.values()]), loop = [];
+  for (let at = to.keys().next().value, k = 0; at && k < to.size; k++) { loop.push(new THREE.Vector3(...at.split(',').map(Number))); at = to.get(at); }
+  for (let r = 0; r < 2; r++) loop.forEach((v, k) => v.lerp(loop[(k + 1) % loop.length].clone().add(loop[(k + loop.length - 1) % loop.length]).multiplyScalar(0.5), 0.5));
+  for (const v of loop) v.y = -0.25;
+  return { geo: g, rim: new THREE.CatmullRomCurve3(loop, true) };
+}
 const MOLD_COLOR = { tower: 0xff9f43, wall: 0xa66cff, star: 0xffd23f, shell: 0xff7eb6 };
-function makeMold(geo, id) {
+function makeMold(geo, id, sandMat) {
   const g = new THREE.Group();
-  const mat = new THREE.MeshStandardMaterial({ color: MOLD_COLOR[id], roughness: 0.28, transparent: true, opacity: 1 });
-  const body = part(geo, mat, OUT_THIN);
-  body.scale.setScalar(1.06);
-  g.add(body);
-  g.userData = { mat };
+  const open = openBottom(geo), mat = new THREE.MeshStandardMaterial({ color: MOLD_COLOR[id], roughness: 0.28, side: THREE.DoubleSide });
+  const body = part(open.geo, mat, OUT_THIN);
+  body.add(part(new THREE.TubeGeometry(open.rim, 160, 0.55, 8, true), mat, OUT_THIN));
+  const fill = new THREE.Mesh(geo, sandMat);     // 裝在裡面的沙：只從開口看得到
+  g.add(body, fill);
+  g.userData = { fill };
   return g;
 }
 
@@ -340,7 +374,7 @@ function create(ctx) {
   const models = { shovel: makeShovel(false), hand: makeHand(), bucket: makeBucket(bucketWaterMat), rake: makeRake(sim.RAKE), sieve: makeSieve(), hose: makeHose(),
                    big: makeShovel(true), trench: makeTrench(sim.TRENCH) };
   const moldGeo = {}, molds = {};
-  for (const id of Object.keys(sim.MOLDS)) { moldGeo[id] = moldGeometry(sim, sim.MOLDS[id]); molds[id] = makeMold(moldGeo[id], id); }
+  for (const id of Object.keys(sim.MOLDS)) { moldGeo[id] = moldGeometry(sim, sim.MOLDS[id]); molds[id] = makeMold(moldGeo[id], id, look.sandMat); }
 
   /* 圖示（先拍，拍完才放進場景） */
   const iconItems = [
@@ -367,11 +401,13 @@ function create(ctx) {
     const h = new THREE.Group(); h.visible = false; scene.add(h); holders[id] = h;
     if (models[id]) { h.add(models[id]); h.scale.setScalar(TS); }
   }
-  for (const id of Object.keys(molds)) { molds[id].visible = false; holders.mold.add(molds[id]); }
+  for (const id of Object.keys(molds)) { molds[id].visible = false; molds[id].position.y = -sim.MOLDS[id].h / 2; holders.mold.add(molds[id]); }   // 繞著模具中間翻（D040）
 
   /* 模具的沙子預覽（透明）＋地上的圈 */
   const ghostMat = new THREE.MeshStandardMaterial({ color: 0xf2d39a, transparent: true, opacity: 0.38, roughness: 1, depthWrite: false });
   const ghost = new THREE.Mesh(moldGeo.tower, ghostMat); ghost.visible = false; scene.add(ghost);
+  /* 提起模具時套在沙堡外面的一層沙：被模具往上吸得長長的，再彈回來晃兩下（D040） */
+  const jelly = new THREE.Mesh(moldGeo.tower, look.sandMat); jelly.visible = false; jelly.castShadow = jelly.receiveShadow = true; scene.add(jelly);
   const ringMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.7, depthWrite: false });
   const ring = new THREE.Mesh(new THREE.RingGeometry(0.86, 1, 40), ringMat);
   ring.visible = false; ring.renderOrder = 3; scene.add(ring);
@@ -386,7 +422,7 @@ function create(ctx) {
   const arcCurve = new THREE.QuadraticBezierCurve3(new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3());
 
   const st = {
-    tool: 'shovel', mold: 'tower', moldTurn: 0,
+    tool: 'shovel', mold: 'tower', moldTurn: 0, moldFill: 0,   // moldFill：模具裡的沙裝到幾分滿（倒出來之後重新裝滿，D040）
     load: { mass: 0, wet: 0 },
     sieve: { mass: 0, wet: 0 },
     needRelease: false,         // 篩子剛舀完：放開滑鼠再按才開始灑（不然會灑回原地）
@@ -436,7 +472,7 @@ function create(ctx) {
     st.tool = t;
     st.anim = null;
     for (const id in holders) holders[id].visible = false;
-    ghost.visible = false; ring.visible = false; stream.visible = false; arc.visible = false;
+    ghost.visible = false; ring.visible = false; stream.visible = false; arc.visible = false; jelly.visible = false;
     st.rakeLast = null; st.trLast = null;
   }
   /* 小手放開抓著的東西（D034）：換工具、上一步、讀檔也會放開 */
@@ -474,7 +510,100 @@ function create(ctx) {
     if (!ptr.down) letGo();
     hint(crab ? '小螃蟹在手上踢腳！拖到想放的地方，放開滑鼠（放進洞裡牠會躲起來）' : '拖到想放的地方，放開滑鼠');
   }
+  /* ---------- 模具倒扣（見 開發筆記 D040）：裝滿沙、開口朝上拿在旁邊 → 翻過來扣下去 → 拍兩下 → 提起來 ---------- */
+  const qM = new THREE.Quaternion(), vM = new THREE.Vector3();
+  /* 翻到幾度、朝哪：先照 yaw 轉好，再繞著「朝玩家的水平軸」翻（turn 0＝倒扣、-PI＝開口朝上） */
+  function moldPose(fwd, turn, yaw) { holders.mold.quaternion.setFromAxisAngle(vM.copy(fwd), turn).multiply(qM.setFromAxisAngle(UP, yaw)); }
+  /* 拿在手上的位置：目標的右邊，不擋住要壓的地方 */
+  function moldRest(out, p, fwd, h) { return out.set(p.x + fwd.z * 15, p.y + h / 2 + 5 + Math.sin(st.bob * 3) * 0.35, p.z - fwd.x * 15); }
+  const MOLD_UP = -Math.PI + 0.2;                // 開口朝上，稍微往左歪（像要倒出來）
+  function setMoldFill(k) {
+    const f = molds[st.mold].userData.fill;
+    f.visible = k > 0.02; f.scale.setScalar(Math.max(0.02, k));      // 從開口中間往外長滿（原點在開口），不會穿出殼
+  }
+  /* 沙灘真的多出沙：開始提起模具的那一刻（被模具和 jelly 蓋著，看不到突然冒出來）。
+     不在扣到地上時就壓：小手拍的時候模具會變扁，沙會從上面穿出來 */
+  function stampNow(a) {
+    if (a.done) return;
+    a.done = true;
+    begin(true);
+    a.added = sim.stamp(world, a.mold, a.hit.x, a.hit.y, a.hit.z, a.yaw);
+  }
+  function stampSound(a) { if (!a.told) { a.told = true; ctx.onAction && ctx.onAction('stamp', { added: a.added, mold: a.mold }); } }
+  /* 動畫播到一半就換工具、換模具、按上一步：沙先壓好、動畫收掉（不然小朋友點了卻沒有壓出來） */
+  function endStamp() {
+    const a = st.anim;
+    if (!a || a.kind !== 'stamp') return;
+    stampNow(a); stampSound(a);
+    st.anim = null; st.moldFill = 0;
+    jelly.visible = false; holders.hand.visible = false;
+  }
+  function stampAnim(a, ptr) {
+    const t = a.t, holder = holders.mold, m = molds[a.mold], h = sim.MOLDS[a.mold].h, base = a.p.y - 1;
+    const hand = holders.hand, ks = ptr.toolScale || 1;
+    ghost.visible = false;
+    m.scale.setScalar(1); m.position.y = -h / 2;
+    if (t < STAMP.flip) {
+      // 翻過來：往左劃一道弧線，一邊轉半圈，開口的沙灑出來一點
+      const k = smooth(t / STAMP.flip);
+      moldRest(v1, a.p, a.fwd, h);
+      holder.position.lerpVectors(v1, v2.set(a.p.x, base + h / 2 + 4.5, a.p.z), k); holder.position.y += Math.sin(k * Math.PI) * 5;
+      moldPose(a.fwd, MOLD_UP * (1 - k), a.yaw);
+      if (k > 0.35 && k < 0.8) sandParts.emit(holder.position.x, holder.position.y, holder.position.z, 2, wetSandColor, 4, 2, 45, 8);
+    } else if (t < STAMP.slam) {
+      const k = easeIn((t - STAMP.flip) / (STAMP.slam - STAMP.flip));
+      holder.position.set(a.p.x, base + h / 2 + 4.5 * (1 - k), a.p.z);
+      moldPose(a.fwd, 0, a.yaw);
+    } else if (t < STAMP.pat) {
+      if (!a.landed) { a.landed = true; dustRing(a, 40); thump(); }
+      // 小手在上面拍兩下，模具跟著扁一下
+      const u = (t - STAMP.slam) / (STAMP.pat - STAMP.slam), s = Math.pow(Math.abs(Math.sin(u * Math.PI * 2)), 2);
+      m.scale.set(1 + s * 0.05, 1 - s * 0.1, 1 + s * 0.05);
+      holder.position.set(a.p.x, base + h / 2, a.p.z);
+      moldPose(a.fwd, 0, a.yaw + Math.sin(u * Math.PI * 4) * 0.03);
+      m.position.y = -h / 2;
+      const n = u > 0.75 ? 2 : u > 0.25 ? 1 : 0;
+      if (n > (a.pats || 0)) { a.pats = n; dustRing(a, 12); thump(); }
+      hand.visible = true;
+      hand.scale.setScalar(TS * ks);
+      orient(hand, UP, v3.set(-a.fwd.z * 0.85 - a.fwd.x * 0.5, 0, a.fwd.x * 0.85 - a.fwd.z * 0.5));
+      hand.position.set(a.p.x, base + topOf(a.mold) * (1 - s * 0.1) + 1.7 * TS * ks + (1 - s) * 5, a.p.z);
+      models.hand.rotation.x = 0.15; models.hand.scale.set(1 + s * 0.1, 1 - s * 0.15, 1 + s * 0.06); models.hand.userData.curl(0);
+    } else {
+      stampNow(a); hand.visible = false;
+      if (!a.lift) { a.lift = true; setMoldFill(0); st.moldFill = 0; jelly.geometry = moldGeo[a.mold]; jelly.rotation.set(0, a.yaw, 0); jelly.position.set(a.p.x, base, a.p.z); }
+      // 提起來：先黏住慢慢拔、沙被吸得長長的，「啵」一聲放開，模具翻回去拿在旁邊
+      const u = clamp01((t - STAMP.pat) / (STAMP.dur - STAMP.pat)), POP = 0.28;
+      const stick = Math.min(1, u / POP), free = clamp01((u - POP) / (1 - POP));
+      const now = ptr.hit && ptr.hit.inGrid ? toWorld(v2, ptr.hit.x, ptr.hit.y, ptr.hit.z) : v2.copy(a.p);
+      moldRest(v1, now, ptr.fwd, h);
+      const go = smooth(clamp01((free - 0.3) / 0.7));                // 先往上離開沙堡，才往旁邊翻
+      v3.set(a.p.x, base + h / 2 + easeIn(stick) * h * 0.14 + easeOut(clamp01(free / 0.5)) * (h + 3), a.p.z);
+      holder.position.lerpVectors(v3, v1, go);
+      let dy = moldYaw(ptr.fwd) - a.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy));
+      moldPose(ptr.fwd, MOLD_UP * go + (u < POP ? Math.sin(u * 70) * 0.03 : 0), a.yaw + dy * go);
+      // 套在外面的那層沙永遠比裡面真的沙大一點，晃的時候才不會穿出來；晃完就收掉
+      const q = u < POP ? easeIn(stick) * 0.14 : 0.14 * Math.exp(-free * 5) * Math.abs(Math.cos(free * 16));
+      jelly.visible = u < 0.9; jelly.scale.set(1.012 - q * 0.04, 1.006 + q, 1.012 - q * 0.04);
+      if (u >= POP) {
+        if (!a.told) { stampSound(a); sparkles.emit(a.p.x, base + h * 0.7, a.p.z, 16, 0xfff3b0, 8, 7, 0, 10); }
+        // 模具口邊上黏著的沙一粒一粒掉下來
+        if (free < 0.45) crumbs(a, holder.position.y - h / 2);
+        if (Math.random() < 0.4) sparkles.emit(a.p.x + (Math.random() - 0.5) * 14, base + Math.random() * h, a.p.z + (Math.random() - 0.5) * 14, 1, 0xfff3b0, 2, 3, 0, 1);
+      }
+    }
+  }
+  const thump = () => ctx.onAction && ctx.onAction('pat', null);
+  /* 模具真的多高（造型的格子高 h 有的留了餘裕） */
+  function topOf(id) { const g = moldGeo[id]; if (!g.boundingBox) g.computeBoundingBox(); return g.boundingBox.max.y + SHELL; }
+  function dustRing(a, n) {
+    for (let k = 0; k < n; k++) { const b = Math.random() * 6.283; sandParts.emit(a.p.x + Math.cos(b) * 8, a.p.y + 0.4, a.p.z + Math.sin(b) * 8, 1, wetSandColor, 8, 6, 40, 1.5); }
+  }
+  function crumbs(a, y) {
+    for (let k = 0; k < 3; k++) { const b = Math.random() * 6.283; sandParts.emit(a.p.x + Math.cos(b) * 7, y, a.p.z + Math.sin(b) * 7, 1, wetSandColor, 1, -3, 45, 1); }
+  }
   function setMold(id) {
+    endStamp();
     st.mold = id;
     for (const k in molds) molds[k].visible = k === id;
     ghost.geometry = moldGeo[id];
@@ -648,13 +777,14 @@ function create(ctx) {
       }
     } else if (tool === 'mold') {
       const yaw = moldYaw(fwd);
-      holder.rotation.set(0, yaw, 0); holder.quaternion.setFromEuler(holder.rotation);
-      holder.position.set(v1.x, v1.y - 1 + 7 + bob, v1.z);
-      const m = molds[st.mold];
-      m.userData.mat.opacity = 0.92; m.position.set(0, 0, 0); m.scale.setScalar(1);
+      // 裝滿沙、開口朝上拿在目標右邊；剛倒完的很快又裝滿（D040）
+      st.moldFill = Math.min(1, st.moldFill + dt * 4);
+      setMoldFill(easeOut(st.moldFill));
+      moldPose(fwd, MOLD_UP, yaw);
+      moldRest(holder.position, v1, fwd, sim.MOLDS[st.mold].h);
       ghost.visible = usable; ghost.position.set(v1.x, v1.y - 1, v1.z); ghost.rotation.set(0, yaw, 0);
       ring.visible = false;
-      if (ptr.pressed && usable) st.anim = { kind: 'stamp', t: 0, dur: 0.75, hit, p: v1.clone(), yaw, done: false };
+      if (ptr.pressed && usable) { setMoldFill(1); st.anim = { kind: 'stamp', t: 0, dur: STAMP.dur, hit, p: v1.clone(), fwd: fwd.clone(), yaw, mold: st.mold, done: false }; }
     } else if (tool === 'rake') {
       // 按住拖：每移動 0.7 格耙一段；跳太遠（滑過沙堡、滑出去）就從新的地方重來
       const raking = ptr.down && usable;
@@ -776,6 +906,7 @@ function create(ctx) {
   function stepAnim(dt, ptr) {
     const a = st.anim;
     a.t += dt;
+    if (a.kind === 'stamp' && st.queued && a.t > STAMP.pat) a.t += dt;   // 下一個已經點了：提起來那段快一倍（D040）
     const k = clamp01(a.t / a.dur);
     if (a.kind === 'dig') {
       const S = SHOVELS[a.tool], sh = models[a.tool], ld = st[S.load];
@@ -866,30 +997,7 @@ function create(ctx) {
         }
         ctx.onAction && ctx.onAction('deco', { ok: !!p });
       }
-    } else if (a.kind === 'stamp') {
-      const holder = holders.mold, m = molds[st.mold];
-      ghost.visible = false;
-      if (k < 0.32) {
-        const d = easeIn(k / 0.32);
-        holder.position.set(a.p.x, a.p.y - 1 + 7 * (1 - d), a.p.z);
-        m.userData.mat.opacity = 0.95;
-      } else {
-        if (!a.done) {
-          a.done = true;
-          begin(true);
-          const added = sim.stamp(world, st.mold, a.hit.x, a.hit.y, a.hit.z, a.yaw);
-          sandParts.emit(a.p.x, a.p.y, a.p.z, 50, wetSandColor, 13, 6, 40, 12);
-          ctx.onAction && ctx.onAction('stamp', { added, mold: st.mold });
-        }
-        const u = (k - 0.32) / 0.68;
-        const sq = u < 0.2 ? Math.sin(u / 0.2 * Math.PI) : 0;
-        m.scale.set(1 + sq * 0.06, 1 - sq * 0.08, 1 + sq * 0.06);
-        const lift = u < 0.2 ? 0 : easeOut((u - 0.2) / 0.8);
-        holder.position.set(a.p.x, a.p.y - 1 + lift * 16, a.p.z);
-        m.userData.mat.opacity = 1 - lift;
-        if (u > 0.25 && Math.random() < 0.5) sparkles.emit(a.p.x + (Math.random() - 0.5) * 14, a.p.y + Math.random() * 10, a.p.z + (Math.random() - 0.5) * 14, 1, 0xfff3b0, 2, 3, 0, 1);
-      }
-    }
+    } else if (a.kind === 'stamp') stampAnim(a, ptr);
     if (a.t >= a.dur) {
       st.anim = null;
       models.shovel.position.set(0, 0, 0); models.shovel.rotation.set(0, 0, 0);
@@ -897,7 +1005,8 @@ function create(ctx) {
       models.hand.scale.set(1, 1, 1);
       models.bucket.rotation.set(0, 0, 0);
       models.sieve.rotation.set(0, 0, 0);
-      for (const id in molds) { molds[id].scale.setScalar(1); molds[id].userData.mat.opacity = 0.92; }
+      for (const id in molds) molds[id].scale.setScalar(1);
+      jelly.visible = false;
     }
   }
 
@@ -920,14 +1029,16 @@ function create(ctx) {
 
   /* 拍照用：先把工具、圈圈、預覽、水柱藏起來畫一張，畫完照原樣放回去（不停動畫，見 D028） */
   function hideWhile(fn) {
-    const objs = [...Object.values(holders), ghost, ring, stream, arc];
+    const objs = [...Object.values(holders), ghost, jelly, ring, stream, arc];
     const was = objs.map(o => o.visible);
     objs.forEach(o => { o.visible = false; });
     try { fn(); } finally { objs.forEach((o, k) => { o.visible = was[k]; }); }
   }
 
   return {
-    icons, setTool, setMold, setDeco, update, hideWhile,
+    icons, setTool, setMold, setDeco, update, hideWhile, endStamp,
+    /* 網格座標的一點閃一下（浪把貝殼帶上岸，D039） */
+    twinkle(gx, gy, gz) { toWorld(v1, gx, gy, gz); sparkles.emit(v1.x, v1.y, v1.z, 10, 0xfff3b0, 4, 5, 0, 3); },
     get state() { return st; },
     turnMold() { st.moldTurn += Math.PI / 4; },
     BUCKET_CAP,

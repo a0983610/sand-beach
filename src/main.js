@@ -5,7 +5,7 @@
 (function () {
 'use strict';
 
-const VERSION = '0.8.0';     // 版本號只放這裡，每次 commit 都跳（見 開發筆記 D012）
+const VERSION = '0.9.0';     // 版本號只放這裡，每次 commit 都跳（見 開發筆記 D012）
 const SIM_HZ = 90;               // 模擬一秒跑幾步（沙一步最多掉一格）
 const MESH_BUDGET_MS = 7;        // 一幀最多花多久重建網格
 
@@ -194,7 +194,12 @@ function boot() {
     }
   }
 
-  const props = Props.create({ scene, world, sim });
+  /* 浪把小東西帶上岸、帶走（D039）：上岸的叮一聲、閃一下；被帶走的咕嚕一聲 */
+  function onWash(kind, p) {
+    Sound.play(kind === 'came' ? 'deco' : 'plop');
+    if (kind === 'came') tools.twinkle(p.x, p.y + 1, p.z);
+  }
+  const props = Props.create({ scene, world, sim, onWash });
   const crabs = Crabs.create({ scene, world, sim, props });       // 小螃蟹會推貝殼、繞過小旗子（D034）
   const tools = Tools.create({ scene, world, sim, look, props, crabs, onHint, onAction, onBegin: () => remember() });
 
@@ -208,6 +213,7 @@ function boot() {
   }
   function remember() { hist.mark(extraNow()); undoBtn.disabled = false; }
   function undo() {
+    tools.endStamp();                            // 模具還在翻：先壓好，這一步退掉的就是它（D040）
     if (!hist.count) { toast('沒有上一步了', 1.5); return; }
     const st = tools.state;
     tools.setTool(st.tool);                      // 停掉正在播的動畫
@@ -276,6 +282,7 @@ function boot() {
 
   function pickTool(id) {
     if (id !== tools.state.tool) Sound.play('click');
+    tools.endStamp();
     tools.setTool(id);
     for (const k in toolBtn) toolBtn[k].classList.toggle('on', k === id);
     moldBar.classList.toggle('show', id === 'mold');
@@ -455,6 +462,13 @@ function boot() {
     if (!waveTold) { toast('浪來了！在靠海的濕沙上蓋城堡、挖護城河，看擋不擋得住', 4.5); waveTold = true; }
   }
   waveBtn.addEventListener('click', callWave);
+  /* 浪過了：說一下帶來了什麼、沖走了什麼（D039） */
+  function tellWash() {
+    const r = props.takeWash();
+    if (r.came && r.lost) toast('浪帶來了 ' + r.came + ' 個貝殼、海星，也沖走了 ' + r.lost + ' 個小東西！', 3.5);
+    else if (r.came) toast('浪帶來了 ' + r.came + ' 個貝殼、海星！用小手撿起來裝飾城堡吧', 3.5);
+    else if (r.lost) toast('有 ' + r.lost + ' 個小東西被浪沖走了（小石頭比較重，沖不走）', 3.5);
+  }
   /* 說明卡：一開始就打開 */
   const card = $('card');
   card.querySelectorAll('[data-icon]').forEach(img => { img.src = tools.icons[img.dataset.icon]; });
@@ -486,7 +500,7 @@ function boot() {
     acc += dt;
     let steps = 0;
     const t0 = performance.now();
-    while (acc >= 1 / SIM_HZ && steps < 3) { stats.awake = sim.step(world); acc -= 1 / SIM_HZ; steps++; }
+    while (acc >= 1 / SIM_HZ && steps < 3) { stats.awake = sim.step(world); props.waveStep(cam.target.x + NX / 2); acc -= 1 / SIM_HZ; steps++; }
     if (steps === 3) acc = 0;
     const t1 = performance.now();
     rebuildDirty();
@@ -505,7 +519,7 @@ function boot() {
     look.setSeaLevel(seaLv);
     look.setSeaMask(!!world.wave, seaLv);                     // 浪水跟網格外的海用同一支 shader 畫（D032）
     if (seaLv > look.wetUpTo + 0.1) look.setWetUpTo(seaLv);   // 網格外的沙也照浪打到的高度變濕（D029）
-    if (waveBtn.disabled && !world.wave) waveBtn.disabled = false;
+    if (waveBtn.disabled && !world.wave) { waveBtn.disabled = false; tellWash(); }
     crabs.update(dt, { level: seaLv, threat: ptr.down && ptr.hit && ptr.hit.inGrid ? ptr.hit : null });
     Sound.loop(tools.state.flow);
     ptr.pressed = false;

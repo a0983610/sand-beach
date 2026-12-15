@@ -2,12 +2,14 @@
    props.js — 擺在沙灘上的小東西：小旗子、貝殼、海星、小石頭（見 開發筆記 D027）
    classic script，掛在 window.Props；要在 tools.js 之後載（用 Tools.kit 的 Q 版描邊）。
    小東西不改格子：位置用網格座標記著，每幀看底下還有沒有沙，沒有就往下掉；被沙蓋住就埋在裡面看不到。
+   浪來的時候貝殼、海星、小旗子會被沖走，浪也會帶新的貝殼、海星上岸（規則在 sim.js 的 washStep，見 D039）。
    ============================================================ */
 (function () {
 'use strict';
 
 const MAX = 80;                       // 沙灘上最多放幾個
 const GRAV = 70;                      // 掉下去的重力（格／秒²）
+const GIFT_MAX = 40;                  // 沙灘上已經有這麼多個，浪就不再帶新的來（留位子給小朋友自己擺，見 D039）
 const KINDS = {
   flag:   { name: '小旗子', colors: [0xff5a5f, 0xffcf33, 0x43b0ff, 0x6fd64f, 0xff7eb6], upright: true, sink: 0.9 },
   shell:  { name: '貝殼',   colors: [0xffc6d9, 0xfff0e0, 0xffb38a, 0xf2d0ff], sink: 0.15 },
@@ -85,9 +87,22 @@ function create(ctx) {
   scene.add(group);
   const items = [];
   const up = new THREE.Vector3(0, 1, 0), n = new THREE.Vector3(), q = new THREE.Quaternion(), qy = new THREE.Quaternion();
+  const lx = new THREE.Vector3(), ly = new THREE.Vector3(), m4 = new THREE.Matrix4();
   let clock = 0;
 
+  /* 被浪沖倒的小旗子（D039）：旗桿躺在沙面上、朝 yaw 的方向，旗面平貼著；tip 0～1 是從站著倒下去的過程 */
+  function placeLying(p) {
+    n.set(p.nx, p.ny, p.nz).normalize();
+    ly.set(Math.sin(p.yaw), 0, Math.cos(p.yaw)).addScaledVector(n, -(Math.sin(p.yaw) * n.x + Math.cos(p.yaw) * n.z)).normalize();
+    lx.crossVectors(ly, n);
+    q.setFromRotationMatrix(m4.makeBasis(lx, ly, n));
+    const t = p.tip * p.tip * (3 - 2 * p.tip);
+    if (p.q0 && t < 1) q.slerpQuaternions(p.q0, q, t);
+    p.obj.quaternion.copy(q);
+    p.obj.position.set(p.x - NX / 2, p.y - KINDS.flag.sink * (1 - t), p.z - NZ / 2).addScaledVector(n, 0.3 * t);
+  }
   function place(p) {
+    if (p.lying) return placeLying(p);
     const k = KINDS[p.kind];
     if (k.upright) n.set(0, 1, 0); else n.set(p.nx, p.ny, p.nz).normalize();
     q.setFromUnitVectors(up, n);
@@ -121,15 +136,18 @@ function create(ctx) {
     group.remove(p.obj);
     return true;
   }
-  function clear() { for (const p of items) group.remove(p.obj); items.length = 0; }
-  /* 存起來／上一步用：只記位置和樣子 */
+  function clear() { for (const p of items) group.remove(p.obj); items.length = 0; wash.came = wash.lost = 0; }
+  /* 存起來／上一步用：只記位置和樣子（l：1＝被浪沖倒的旗子；漂在網格外海上的不記，D039） */
   function list() {
-    return items.map(p => ({ k: p.kind, c: p.color, x: +p.x.toFixed(3), y: +p.y.toFixed(3), z: +p.z.toFixed(3),
-                             nx: +p.nx.toFixed(3), ny: +p.ny.toFixed(3), nz: +p.nz.toFixed(3), yaw: +p.yaw.toFixed(3) }));
+    return items.filter(p => p.z <= NZ - 1).map(p => Object.assign({ k: p.kind, c: p.color, x: +p.x.toFixed(3), y: +p.y.toFixed(3), z: +p.z.toFixed(3),
+                             nx: +p.nx.toFixed(3), ny: +p.ny.toFixed(3), nz: +p.nz.toFixed(3), yaw: +p.yaw.toFixed(3) }, p.lying ? { l: 1 } : null));
   }
   function setAll(arr) {
     clear();
-    for (const a of arr || []) add(a.k, a.x, a.y, a.z, a.nx, a.ny, a.nz, a.yaw, a.c);
+    for (const a of arr || []) {
+      const p = add(a.k, a.x, a.y, a.z, a.nx, a.ny, a.nz, a.yaw, a.c);
+      if (p && a.l) { p.lying = true; p.tip = 1; place(p); }
+    }
   }
   const ray = new THREE.Raycaster();
   /* 滑鼠指到哪一個（射線用網格座標的起點、方向，回傳距離跟 sim.raycast 的 t 同一個單位） */
@@ -142,7 +160,7 @@ function create(ctx) {
   }
 
   /* ---------- 小手抓起來（見 開發筆記 D034）：抓著的時候不管底下有沒有沙，跟著手走；放開就往下掉 ---------- */
-  function grab(p) { p.held = true; p.falling = false; p.vy = 0; }
+  function grab(p) { p.held = true; p.falling = false; p.vy = 0; p.afloat = false; p.gift = false; p.lying = false; }   // 倒掉的旗子拿起來就扶正了
   function carry(p, x, y, z) {
     p.x = Math.max(0, Math.min(NX - 1, x)); p.z = Math.max(0, Math.min(NZ - 1, z)); p.y = y;
     p.nx = 0; p.ny = 1; p.nz = 0;
@@ -168,12 +186,56 @@ function create(ctx) {
     return true;
   }
 
+  /* ---------- 浪（見 開發筆記 D039）：main 每走一步模擬就叫一次 ----------
+     貝殼、海星、小旗子照 sim.washStep 漂；每一道浪剛漲的時候，在網格外的海上放 2～4 個新的貝殼、海星，跟著浪漂上岸。
+     focusX：現在看的地方（網格座標），新的從那附近上岸，才看得到 */
+  const wash = { came: 0, lost: 0, gifted: null };     // 這一道浪帶來幾個、沖走幾個
+  function bringGifts(focusX) {
+    if (items.length >= GIFT_MAX) return;
+    const n = 2 + (Math.random() * 3 | 0);
+    for (let k = 0; k < n; k++) {
+      const tx = Math.max(6, Math.min(NX - 7, focusX + ((k + Math.random()) / n - 0.5) * 80));
+      const kind = Math.random() < 0.6 ? 'shell' : 'star';
+      const p = add(kind, tx + (Math.random() - 0.5) * 12, sim.waveLevel(world) - 0.3, NZ + 5 + Math.random() * 6, 0, 1, 0, Math.random() * 6.28, (Math.random() * 4) | 0);
+      if (p) Object.assign(p, { afloat: true, gift: true, tx, tz: NZ - 8 - Math.random() * 14, vx: 0, vz: 0 });
+    }
+  }
+  function waveStep(focusX) {
+    const v = world.wave;
+    if (v && v.t >= 20 && wash.gifted !== v) { wash.gifted = v; if (v.t < 60) bringGifts(focusX); }
+    if (!v && !items.some(p => p.afloat)) return;
+    for (const p of items.slice()) {
+      const e = sim.washStep(world, p);
+      if (e === 'lift') {
+        p.falling = false;
+        if (p.kind === 'flag' && !p.lying) {           // 旗子：往水流的方向倒
+          p.lying = true; p.tip = 0; p.q0 = p.obj.quaternion.clone();
+          p.yaw = (v.t < sim.WAVE.rise + sim.WAVE.hold ? Math.PI : 0) + (Math.random() - 0.5) * 1.6;
+        }
+      } else if (e === 'strand') {
+        p.falling = true; p.vy = 0;
+        if (p.gift) { p.gift = false; wash.came++; ctx.onWash && ctx.onWash('came', p); }
+      } else if (e === 'out') {
+        remove(p);
+        if (!p.gift) { wash.lost++; ctx.onWash && ctx.onWash('lost', p); }
+      }
+    }
+  }
+  /* 這一道浪的結果（浪過了 main 拿去跳提示），拿完歸零 */
+  function takeWash() { const r = { came: wash.came, lost: wash.lost }; wash.came = wash.lost = 0; return r; }
+
   function update(dt) {
     clock += dt;
     for (const p of items) {
       const k = KINDS[p.kind];
+      if (p.lying && p.tip < 1) { p.tip = Math.min(1, p.tip + dt * 3); if (!p.afloat && !p.falling) place(p); }
       if (p.held) {
         // 抓著的：位置由 carry 給
+      } else if (p.afloat) {
+        // 浮在水上：跟著水面左右晃、慢慢打轉（位置是 waveStep 給的）
+        p.nx = Math.sin(clock * 3.1 + p.phase) * 0.22; p.ny = 1; p.nz = Math.cos(clock * 2.6 + p.phase * 1.7) * 0.22;
+        p.yaw += Math.sin(p.phase * 3) * dt * 1.4;
+        place(p);
       } else if (!p.falling) {
         // 底下沒沙了（被挖走、塌掉、浪沖掉）就往下掉
         if (sim.sandAt(world, p.x, p.y - 0.7, p.z) < 128 && sim.sandAt(world, p.x, p.y + 0.3, p.z) < 128) { p.falling = true; p.vy = 0; }
@@ -190,12 +252,12 @@ function create(ctx) {
         } else p.y = ny;
         place(p);
       }
-      if (k.upright && p.obj.userData.anim.pennant) p.obj.userData.anim.pennant.rotation.y = Math.sin(clock * 3.2 + p.phase) * 0.3;
+      if (k.upright && p.obj.userData.anim.pennant) p.obj.userData.anim.pennant.rotation.y = p.lying ? 0 : Math.sin(clock * 3.2 + p.phase) * 0.3;
     }
   }
 
   return {
-    KINDS, MAX, makeModel, add, remove, clear, list, setAll, pick, update, grab, carry, release, nudge,
+    KINDS, MAX, makeModel, add, remove, clear, list, setAll, pick, update, grab, carry, release, nudge, waveStep, takeWash,
     get count() { return items.length; },
     get items() { return items; },
   };

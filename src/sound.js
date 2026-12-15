@@ -112,6 +112,8 @@ const VOICES = {
     burst(ac, d, t + 1.2, { type: 'lowpass', f0: 1600, f1: 250, q: 0.6, gain: 0.5, attack: 0.05, decay: 2.8 });
     burst(ac, d, t + 1.1, { f0: 3500, f1: 1200, q: 0.5, gain: 0.18, attack: 0.15, decay: 1.6 });
   },
+  // 小東西被浪帶走：咕嚕（越來越低）（D039）
+  plop(ac, d, t) { for (let k = 0; k < 3; k++) tone(ac, d, t + k * 0.09, { f0: 520 - k * 110, f1: 760 - k * 150, slide: 0.05, gain: 0.22, attack: 0.004, decay: 0.07 }); },
   // 小按鈕：輕輕的啵
   click(ac, d, t) { tone(ac, d, t, { f0: 520, f1: 760, slide: 0.04, gain: 0.18, attack: 0.003, decay: 0.07 }); },
 };

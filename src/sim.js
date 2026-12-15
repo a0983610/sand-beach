@@ -654,6 +654,82 @@ function surge(w, i, x, y, z) {
   return !!box;
 }
 
+/* ---------- 浪沖小東西（見 開發筆記 D039）----------
+   小東西不在格子裡（D027），這裡只有「浪會把它帶到哪」的規則，吃一個 { kind, x, y, z, … } 的物件（網格座標），不碰畫面。
+   lift：水多深才浮起來；draft：浮著的時候吃水多深；pull：退浪時被往海裡拖的力道；沒列的（小石頭）太重，浪沖不動 */
+const WASH = { shell: { lift: 0.45, draft: 0.2, pull: 1 }, star: { lift: 0.45, draft: 0.15, pull: 1 }, flag: { lift: 1.3, draft: 0.1, pull: 0.7 } };
+const WASH_IN = 0.16, WASH_OUT = 0.2, WASH_DRY = 0.25;   // 一步往岸上推、往海裡拖多遠（格）；水比這個淺就擱淺
+/* (x, z) 那一柱、高度 y 附近的水：out.top 水面、out.floor 水底的沙面；沒有水時 top = floor。
+   只算大半是空的格子（沙 < 128）：泡水的沙牆裡也有水，算進去的話貝殼會穿過沙牆漂走（M23 抓到的） */
+function waterAt(w, x, y, z, out) {
+  const { NX, NY, NZ, D, A } = w, xi = Math.round(x), zi = Math.round(z);
+  out.top = out.floor = y;
+  if (xi < 0 || zi < 0 || xi >= NX || zi >= NZ) {             // 網格外：海面、地形公式
+    out.floor = baseH(w, x, z); out.top = Math.max(out.floor, waveLevel(w));
+    return out;
+  }
+  const at = c => (c * NZ + zi) * NX + xi, wet = c => c >= 0 && c < NY && A[at(c)] > 0 && D[at(c)] < 128;
+  const c0 = Math.floor(y + 0.5);
+  let c = wet(c0) ? c0 : wet(c0 + 1) ? c0 + 1 : wet(c0 - 1) ? c0 - 1 : -1;
+  if (c < 0) return out;
+  let b = c;
+  while (wet(c + 1)) c++;
+  while (wet(b - 1)) b--;
+  if (b > 0 && A[at(b - 1)] > 0) b--;                         // 水底那一格：下半是沙、上半是水
+  out.top = c - 0.5 + (D[at(c)] + A[at(c)]) / 255;
+  out.floor = b - 0.5 + D[at(b)] / 255;
+  return out;
+}
+const WT = { top: 0, floor: 0 }, WN = { top: 0, floor: 0 };
+/* 一步：浪來的時候跟模擬一起走（sim.step 之後叫）。回傳這一步發生的事：
+   'lift' 浮起來、'strand' 擱淺（底下的沙面由 props.js 放下去）、'out' 被帶到海裡不見了，其他 null。
+   p.gift：浪帶來的（props.js 放在網格外的海上），漲的時候往 (p.tx, p.tz) 走，退的時候不太會被拖回去 */
+function washStep(w, p) {
+  const s = WASH[p.kind], v = w.wave, NX = w.NX, NZ = w.NZ;
+  if (!s || p.held) return null;
+  if (!v) {                                                   // 浪過了還浮著（坑、護城河裡）：沉下去
+    if (!p.afloat) return null;
+    p.afloat = false;
+    return p.z > NZ - 1 ? 'out' : 'strand';
+  }
+  waterAt(w, p.x, p.y, p.z, WT);
+  const deep = WT.top - WT.floor, up = v.t <= WAVE.rise + WAVE.hold;
+  let ev = null;
+  if (!p.afloat) {
+    if (deep < s.lift || v.t - p.rest >= 0 && v.t - p.rest < 40) return null;   // 剛擱淺的先躺一下，不然水一晃就一直浮起來、掉下去
+    p.afloat = true; p.vx = 0; p.vz = 0; ev = 'lift';
+  } else if (deep < WASH_DRY && p.z <= NZ - 1) { p.afloat = false; p.rest = v.t; return 'strand'; }
+  // 想往哪邊漂：漲的時候往岸上（越來越慢），退的時候往海裡；左右各自晃一點，才不會一整排一起走
+  const ph = p.phase || 0;
+  let tx = Math.sin(ph + v.t * 0.06) * 0.04, tz;
+  if (up) {
+    const left = Math.max(10, WAVE.rise + WAVE.hold - v.t);
+    if (p.gift) { tx = (p.tx - p.x) / left; tz = Math.max(-0.5, Math.min(0.1, (p.tz - p.z) / left)); }
+    else tz = -WASH_IN * left / (WAVE.rise + WAVE.hold);
+  } else tz = WASH_OUT * (p.gift ? 0.25 : s.pull) * (0.9 + 0.2 * Math.abs(Math.sin(ph))) * Math.min(1, (v.t - WAVE.rise - WAVE.hold) / 30);
+  p.vx += (tx - p.vx) * 0.1; p.vz += (tz - p.vz) * 0.1;
+  // 前面沒有水（沙牆、還沒濕的沙灘）就過不去：先試斜著走，再試只走一個方向。
+  // 頭上還要有兩格空的：泡水的沙牆裡會滲出一格高的縫（D029），不擋的話貝殼會從縫裡鑽過沙牆（M23 抓到的）
+  const can = (x, z) => {
+    if (x < 1 || x > NX - 2 || z < 1) return false;
+    if (z > NZ - 1) return true;                              // 出了網格就一路往外漂（海退了那裡很淺，擋著會卡在岸邊）
+    waterAt(w, x, p.y, z, WN);
+    if (WN.top - WN.floor < WASH_DRY) return false;
+    const xi = Math.round(x), zi = Math.round(z), c = Math.floor(p.y + 0.5);
+    return sampleD(w, xi, c + 1, zi) < 128 && sampleD(w, xi, c + 2, zi) < 128;
+  };
+  if (can(p.x + p.vx, p.z + p.vz)) { p.x += p.vx; p.z += p.vz; }
+  else if (can(p.x, p.z + p.vz)) { p.z += p.vz; p.vx = 0; }
+  else if (can(p.x + p.vx, p.z)) { p.x += p.vx; p.vz = 0; }
+  else { p.vx = 0; p.vz = 0; }
+  // 浮在水面上一上一下；出了網格越漂越沉
+  waterAt(w, p.x, p.y, p.z, WT);
+  const y = WT.top - s.draft + Math.sin(ph + v.t * 0.12) * 0.12 - Math.max(0, up ? 0 : p.z - NZ - 4) * 0.25;
+  p.y += (y - p.y) * 0.35;
+  if (!up && p.z > NZ + 12) { p.afloat = false; return 'out'; }
+  return ev;
+}
+
 /* 地下水：挖到海平面以下的洞，洞底慢慢滲水上來（見 D017） */
 function spring(w, i, x, y, z) {
   if (w.D[i] >= 200) return false;
@@ -1272,6 +1348,7 @@ const api = {
   rake, RAKE, sprinkle, trench, TRENCH,
   raycast, totals, awakeCount, snapshot, restore, createHistory,
   startWave, waveLevel, WAVE,
+  washStep, waterAt, WASH,                                // 浪沖小東西（D039）
   sandAt: (w, x, y, z) => tri(w, x, y, z, sampleD),     // 任一點的沙量（內插，128 以上算在沙裡面；小東西判斷撐不撐得住用）
 };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;

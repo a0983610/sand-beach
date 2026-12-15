@@ -592,6 +592,38 @@ for (const id of Object.keys(sim.MOLDS)) {
      JSON.stringify(got) + '、那一塊 ' + inside + ' 格不一樣、外面 ' + outside + ' 格不一樣、醒著的區塊' + (awakeOk ? '一樣' : '不一樣'));
 }
 
+/* M23 浪沖小東西（D039）：靠海的貝殼被沖走、遠一點的被沖到別的地方擱淺、浪打不到的不動、沙圈圍著的出不去；
+   小石頭不動；旗子要水更深才倒；浪帶來的（gift）留在岸上。擱淺的都貼在沙面上（差 0.8 格內，props.js 再放下去）。對照：平常倒水不會把貝殼漂走 */
+{
+  const w = sim.createWorld();
+  sim.initBeach(w);
+  // 沙圈：外徑 9、內徑 4 的實心濕沙，裡面放一個貝殼
+  sim.stamp(w, { r: 10, h: 8, sd: (x, y, z) => Math.max(Math.hypot(x, z) - 9, 4 - Math.hypot(x, z), y - 7) }, 70, sim.surfaceY(w, 70, 112), 112, 0);
+  for (let n = 0; n < 3000 && sim.step(w); n++);
+  const P = {}, put = (id, kind, x, z, more) => { P[id] = Object.assign({ kind, x, z, x0: x, z0: z, y: sim.surfaceY(w, x, z), phase: 1, ev: [] }, more); };
+  put('near', 'shell', 20, 123); put('mid', 'shell', 20, 108); put('far', 'shell', 20, 85); put('ring', 'shell', 70, 112); put('open', 'shell', 20, 112);
+  put('pebble', 'pebble', 88, 122); put('flagDeep', 'flag', 35, 116); put('flagShallow', 'flag', 35, 108);
+  put('gift', 'star', 44, 134, { y: 11.8, afloat: true, gift: true, tx: 48, tz: 110, vx: 0, vz: 0 });
+  sim.startWave(w, 6);
+  const list = Object.values(P);
+  for (let n = 0; n < 700 && (w.wave || list.some(p => p.afloat)); n++) {
+    sim.step(w);
+    for (const p of list) if (!p.ev.includes('out')) { const e = sim.washStep(w, p); if (e) p.ev.push(e); }
+  }
+  const moved = p => Math.hypot(p.x - p.x0, p.z - p.z0), off = p => Math.abs(p.y - sim.surfaceY(w, Math.round(p.x), Math.round(p.z)));
+  const say = p => p.ev.join('→') + ' 移了 ' + moved(p).toFixed(1);
+  ok('M23', '浪：靠海的貝殼被沖走；遠一點的浮起來、換個地方擱淺在沙面上', P.near.ev.join() === 'lift,out' && P.mid.ev.join() === 'lift,strand' && moved(P.mid) > 1 && off(P.mid) < 0.8, say(P.near) + '；' + say(P.mid));
+  ok('M23', '浪打不到的貝殼不動；小石頭一直在浪裡也不動', [P.far, P.pebble].every(p => p.ev.length === 0 && moved(p) === 0), [P.far, P.pebble].map(say).join('；'));
+  ok('M23', '沙圈圍著的貝殼會浮起來（沙牆滲水）但出不去，最後還在圈裡（內徑 4 格；不能從沙牆滲出來的縫鑽出去）；對照：同一排沒圍的被帶走 5 格以上', P.ring.ev.includes('lift') && moved(P.ring) < 4.5 && moved(P.open) > 5, say(P.ring) + '；' + say(P.open));
+  ok('M23', '小旗子：水深的地方倒下來、水淺的地方（同一排的貝殼漂走了）還站著', P.flagDeep.ev[0] === 'lift' && P.flagShallow.ev.length === 0, say(P.flagDeep) + '；' + say(P.flagShallow));
+  ok('M23', '浪帶來的海星留在岸上（離要去的地方 6 格內）', P.gift.ev.join() === 'strand' && Math.hypot(P.gift.x - 48, P.gift.z - 110) < 6 && off(P.gift) < 0.8, 'x ' + P.gift.x.toFixed(1) + '、z ' + P.gift.z.toFixed(1));
+  // 對照：沒有浪的時候，把貝殼泡在一大灘水裡
+  const w2 = flatWorld(255, 200), shell = { kind: 'shell', x: 32, z: 32, y: w2.base, phase: 1 }, at = { top: 0, floor: 0 };
+  let deep = 0, evs = 0;
+  for (let n = 0; n < 60; n++) { sim.pour(w2, 32, w2.base + 1, 32, 255 * 8); sim.step(w2); sim.waterAt(w2, 32, w2.base, 32, at); deep = Math.max(deep, at.top - at.floor); if (sim.washStep(w2, shell)) evs++; }
+  ok('M23', '對照：沒有浪時倒水淹過貝殼（水比浮起來要的還深），貝殼不會漂走', deep > sim.WASH.shell.lift && evs === 0 && shell.x === 32 && shell.z === 32, '水深 ' + deep.toFixed(2));
+}
+
 /* G1 平地的網格：頂點都在沙面（base）上、法線朝上 */
 {
   const w = flatWorld(0, 0);

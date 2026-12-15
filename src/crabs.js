@@ -142,7 +142,7 @@ function create(ctx) {
   function bump(c, nx, nz, ux, uz) {
     if (!props) return false;
     for (const p of props.items) {
-      if (p.held || p.falling || Math.abs(p.y - c.y) > 3) continue;
+      if (p.held || p.falling || p.afloat || Math.abs(p.y - c.y) > 3) continue;      // 抓著、掉下來、漂在浪上的（D039）碰不到
       const hit = PROP_HIT[p.kind] || PROP_HIT.pebble;
       const dx = p.x - nx, dz = p.z - nz, d = Math.hypot(dx, dz), need = BODY_R + hit.r;
       if (d >= need || d >= Math.hypot(p.x - c.x, p.z - c.z)) continue;   // 沒碰到，或是往外走（小東西被放在身上時才走得開）

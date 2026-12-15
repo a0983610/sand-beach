@@ -173,6 +173,21 @@ async function main() {
     const moldH = await page.evaluate(() => __sand.sim.MOLDS.tower.h);
     ok('E5', '壓城堡塔：那一點的沙高起來、總沙量變多', h1 - h0 > moldH * 0.6 && sb > sa, '高 ' + h0.toFixed(1) + ' → ' + h1.toFixed(1) + '（塔高 ' + moldH + '）');
 
+    // 模具還在翻（D040）就換工具：點了就要壓出來；接著按上一步，退掉的就是這一個
+    const sc0 = (await totals()).sand, pats0 = await page.evaluate(() => Sound.played.pat || 0);
+    const cp = await screenAt(102, 60);
+    await page.mouse.move(cp.x, cp.y); await page.waitForTimeout(120);
+    await page.mouse.down(); await page.mouse.up();
+    const early = await page.waitForFunction(() => { const a = __sand.tools.state.anim; return a && a.kind === 'stamp' ? { done: a.done, t: a.t } : null; }, null, { timeout: 10000, polling: 'raf' }).then(h => h.jsonValue());
+    const sc1 = (await totals()).sand;
+    await page.keyboard.press('1');
+    const sc2 = (await totals()).sand, tool5 = await page.evaluate(() => __sand.tools.state.tool + '/' + (__sand.tools.state.anim ? 'anim' : 'idle'));
+    await page.keyboard.press('Control+z'); await page.waitForTimeout(150);
+    const sc3 = (await totals()).sand;
+    ok('E5', '模具還在半空中翻的時候換成鏟子：沙一樣壓出來；按上一步退掉的就是這一個', !early.done && sc1 === sc0 && sc2 > sc0 + 255 * 500 && tool5 === 'shovel/idle' && sc3 === sc0,
+       '多 ' + ((sc2 - sc0) / 255).toFixed(0) + ' 格、' + tool5 + '、退掉之後差 ' + (sc3 - sc0));
+    ok('E5', '壓模具的時候扣下去一聲、拍兩下（前面那座塔）', pats0 === 3, pats0 + ' 聲');
+
     /* ---------- E6 小水桶：按住倒水，桶裡的水變少、沙灘多了水（或被沙吸走變濕）；點海水裝滿 ---------- */
     console.log('E6 小水桶');
     await page.click('#toolbar .tbtn[data-tool="bucket"]');
@@ -489,6 +504,37 @@ async function main() {
     ok('E20', '浪過了：按鈕又能按、海面退回去、遮罩清空、網格外的沙也打濕到浪最高的地方', !wv3.dis && Math.abs(wv3.sea - wv3.seaY) < 0.01 && wv3.mask === 0 && wv3.wet > wv3.seaY + 4, '濕到 ' + wv3.wet.toFixed(1));
     await page.keyboard.press('Control+z'); await page.waitForTimeout(200);
     ok('E20', '按上一步：回到浪來之前', (await finger()) === fpW0);
+
+    /* ---------- E27 浪和小東西（D039）：靠海放貝殼、小石頭、小旗子（位置用探針量過：浪高 5～7 都是這個結果），叫浪：主迴圈會放新的貝殼、海星在海上；浪過了貝殼不見、小石頭還在、
+       旗子倒了、新的留在沙灘上、跳提示；存下來讀回去旗子還是倒的；按上一步全部回到浪來之前 ---------- */
+    console.log('E27 浪和小東西');
+    const deco0 = await page.evaluate(() => {
+      const s = __sand, w = s.world, ox = (w.NX - 128) / 2, oz = w.NZ - 128;
+      const keep = JSON.stringify(s.props.list());
+      for (const [k, x, z] of [['shell', 60, 124], ['pebble', 70, 124], ['flag', 80, 118]]) s.props.add(k, x + ox, s.sim.surfaceY(w, x + ox, z + oz), z + oz, 0, 1, 0, 0, 0);
+      return { keep, before: JSON.stringify(s.props.list()), n: s.props.count };
+    });
+    await page.click('#btnWave');
+    // 前 20 步由遊戲自己的主迴圈走（驗接線），之後一步一步快轉
+    const came = await page.waitForFunction(() => __sand.props.items.filter(p => p.gift).length, null, { timeout: 20000 }).then(h => h.jsonValue(), () => 0);
+    const wash = await page.evaluate(() => {
+      const s = __sand, w = s.world; let guard = 0, lying = null;
+      while (w.wave && guard++ < 800) { s.sim.step(w); s.props.waveStep(w.NX / 2); s.props.update(1 / 90); }
+      for (let k = 0; k < 90; k++) s.props.update(1 / 90);
+      const it = s.props.items, flag = it.find(p => p.kind === 'flag' && p.lying);
+      const off = p => Math.abs(p.y - s.sim.surfaceY(w, Math.round(p.x), Math.round(p.z)));
+      if (flag) { const l = s.props.list(); s.props.setAll(l); lying = JSON.stringify(s.props.list()) === JSON.stringify(l) && s.props.items.some(p => p.lying && p.tip === 1); }
+      return { list: s.props.list(), flag: !!flag, lying, floating: s.props.items.some(p => p.afloat), off: Math.max(...s.props.items.map(off)) };
+    });
+    const before27 = JSON.parse(deco0.before), has = (l, k, x) => l.some(p => p.k === k && Math.abs(p.x - x) < 0.01);
+    const [sx, px27] = [60, 70].map(v => v + OX);
+    ok('E27', '叫浪：海上多了 2～4 個新的貝殼、海星；浪過了都留在沙灘上', came >= 2 && came <= 4 && wash.list.length >= before27.length - 1 + came - 1 && !wash.floating && wash.off < 1,
+       '帶來 ' + came + ' 個、總共 ' + before27.length + ' → ' + wash.list.length + ' 個、離沙面最多 ' + wash.off.toFixed(2) + ' 格');
+    ok('E27', '靠海的貝殼被沖走、小石頭還在原地、小旗子倒了（存下來再讀回去還是倒的）', has(before27, 'shell', sx) && !has(wash.list, 'shell', sx) && has(wash.list, 'pebble', px27) && wash.flag && wash.lying);
+    await page.keyboard.press('Control+z'); await page.waitForTimeout(200);
+    ok('E27', '按上一步：小東西都回到浪來之前', (await page.evaluate(() => JSON.stringify(__sand.props.list()))) === deco0.before);
+    await page.evaluate(k => __sand.props.setAll(JSON.parse(k)), deco0.keep);     // 放回 E27 之前的，後面 E14 要存 E18 放的
+    await asleep();
 
     /* ---------- E14 存檔：存在第 1 格 → 整平 → 拿出來，每一格跟存的時候一樣；重新開頁面還在；已經存過的格子要按兩次才蓋掉（D021） ---------- */
     if (run('E14', '存檔')) {
