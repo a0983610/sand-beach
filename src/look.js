@@ -154,7 +154,9 @@ function build(renderer, scene, world, sim) {
       col[o] = tmp[0]; col[o + 1] = tmp[1]; col[o + 2] = tmp[2];
       wet[j * n + i] = Math.min(1, wt + under);
       if (gz > NZ - 40 && h < world.seaY + 10 && h >= world.seaY) coast.push({ k: j * n + i, i, j, h, wet: Math.min(1, wt + under) });
-      if (deep) h -= 3; else if (inside) h -= 0.3;
+      // 網格裡由格子的沙畫，這張地面要藏在底下。離邊 8 格以上直接壓到網格底下（原本只降 3 格：坑挖得比 3 格深，
+      // 這張地面就像一片蓋子蓋住坑底和坑裡的水，連通管的另一個坑漲上來的水看不到，見 開發筆記 D037）
+      if (deep) h = -4; else if (inside) h -= 0.3;
       pos[o] = x; pos[o + 1] = h; pos[o + 2] = z;
     }
     const idx = new Uint32Array((n - 1) * (n - 1) * 6);

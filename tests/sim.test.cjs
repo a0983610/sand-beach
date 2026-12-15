@@ -514,6 +514,43 @@ for (const id of Object.keys(sim.MOLDS)) {
   ok('M20', '從一頭噴 20 秒：水沿著水道流到 38 格外（x70 有 1.2 格深以上的水）', col(70) > 1.2, 'x40 ' + col(40).toFixed(2) + '、x50 ' + col(50).toFixed(2) + '、x60 ' + col(60).toFixed(2) + '、x70 ' + col(70).toFixed(2) + '、x80 ' + col(80).toFixed(2));
 }
 
+/* M21 連通管（D036）：濕又拍實的沙台上兩個 8×8 的坑，底下一條 2×2 的隧道連著（頂在 11.5），A 灌到 19.5（不吸水，看水量）。
+   10 秒後 B 的水面漲過隧道頂、跟 A 差不到 0.3 格；水量一份不少；平了會睡。
+   改之前（格子水沒有水壓）：10 秒後 A 17.50、B 10.48，30 秒後 A 16.50、B 11.23 就睡了（B 只到隧道頂）。
+   對照：中間沒有隧道，B 一滴水都沒有、A 不降（水壓只走連著的水，不會穿過沙） */
+{
+  const waterTop = (w, x, z) => { for (let y = w.NY - 1; y >= 0; y--) { const i = idx(w, x, y, z); if (w.A[i] > 20) return y + (w.A[i] + w.D[i]) / 255 - 0.5; } return 0; };
+  function pits(tunnel) {
+    const w = sim.createWorld({ nx: 64, ny: 32, nz: 64, flat: true, base: 8, springs: false, absorb: false });
+    sim.initBeach(w);
+    for (let i = 0; i < w.N; i++) if (w.D[i]) { w.W[i] = 255; w.F[i] = 230; }
+    const box = (x0, x1, y0, y1, z0, z1, d) => {
+      for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) for (let x = x0; x <= x1; x++) {
+        const i = idx(w, x, y, z); w.D[i] = d; w.W[i] = d ? 255 : 0; w.F[i] = d ? 230 : 0; w.S[i] = d ? 255 : 0; w.A[i] = 0;
+      }
+      sim.touchBox(w, x0, y0, z0, x1, y1, z1);
+    };
+    box(10, 54, 9, 20, 20, 44, 255); settle(w, 400);            // 沙台頂在 20.5
+    box(14, 21, 10, 20, 28, 35, 0);                              // 坑 A
+    box(43, 50, 10, 20, 28, 35, 0);                              // 坑 B
+    if (tunnel) box(22, 42, 10, 11, 31, 32, 0);                  // 底下的隧道
+    settle(w, 400);
+    for (let y = 10; y <= 19; y++) for (let z = 28; z <= 35; z++) for (let x = 14; x <= 21; x++) w.A[idx(w, x, y, z)] = 255;
+    sim.touchBox(w, 14, 10, 28, 21, 19, 35);
+    const water0 = sim.totals(w).water;
+    for (let k = 0; k < 90 * 10; k++) sim.step(w);
+    return { w, water0, a: waterTop(w, 17, 31), b: waterTop(w, 46, 31) };
+  }
+  const p = pits(true);
+  ok('M21', '連通管：10 秒後 B 的水面漲過隧道頂（11.5）、跟 A 差不到 0.3 格；水量不變', p.b > 12 && Math.abs(p.a - p.b) < 0.3 && sim.totals(p.w).water === p.water0,
+     'A ' + p.a.toFixed(2) + '、B ' + p.b.toFixed(2) + '、水量 ' + sim.totals(p.w).water + ' / ' + p.water0);
+  const n = settle(p.w, 3000);
+  ok('M21', '平了之後會睡著', sim.awakeCount(p.w) === 0, 900 + n + ' 步後還有 ' + sim.awakeCount(p.w) + ' 個區塊醒著');
+  const c = pits(false);
+  let bWater = 0; for (let y = 0; y < c.w.NY; y++) for (let z = 28; z <= 35; z++) for (let x = 43; x <= 50; x++) bWater += c.w.A[idx(c.w, x, y, z)];
+  ok('M21', '對照：中間沒有隧道，B 一滴水都沒有、A 還在 19.4 以上（水不會穿過沙）', bWater === 0 && c.a > 19.4, 'B 的水 ' + bWater + '、A ' + c.a.toFixed(2));
+}
+
 /* G1 平地的網格：頂點都在沙面（base）上、法線朝上 */
 {
   const w = flatWorld(0, 0);

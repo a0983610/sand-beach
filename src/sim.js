@@ -51,6 +51,7 @@ function createWorld(opt) {
     seeped: 0,                                // 滲進地下水的水（D033）
     _slow: 0,                                 // 這個區塊有水等著往下滲（step 用，D033）
     spilled: 0,                               // 從網格邊上滑出去的沙（D033）
+    _pressure: null,                          // 水壓找路用的暫存（第一次用才配置，D036）
   };
 }
 
@@ -347,7 +348,90 @@ function waterCell(w, i, x, y, z) {
     markCell(w, x, y, z, true); markCell(w, nx, y, nz, true);
     changed = true;
   }
+  /* 水壓（連通管，見 開發筆記 D036）：站在深水上面的表面那格，隔幾步找一次「連著的水裡有沒有水面比這裡低的地方」。浪來的時候不算（浪的數字是照沒有水壓調的，D029） */
+  if (!w.wave && A[i] && y > 0 && ((x * 3 + z * 5 + w.tick) & (PRESSURE.every - 1)) === 0) {
+    const b = i - L;
+    if (D[b] < PRESSURE.open && 255 - D[b] - A[b] < PRESSURE.minRoom && (y === w.NY - 1 || !A[i + L]) && pressure(w, i, x, y, z)) changed = true;
+  }
   return changed;
+}
+
+/* 水壓（見 開發筆記 D036）：連在一起的水，水面要一樣高（連通管）。
+   兩個坑用隧道連著：A 的水從隧道擠到 B，B 的水面漲到跟 A 一樣高。原本格子水沒有水壓，B 只漲到隧道頂（D033 的探針：A 17.4、B 10.5）。
+   做法：從水面那格底下開始，沿著滿滿的水（沙不到 open、空位不到 minRoom 份）往下、往旁邊走（只走比這裡的水面低的格子，往上擠只到跟這裡一樣高；最多走 budget 格），
+   沿路記下碰到的水面（有水、上面沒水）和空位，從最高的水面搬到最低的空位，一對一對搬（每對最多 max 份、差的一半；一次最多 pairs 對）。
+   - 搬到最低的、不是最近的：A 的水面在降的時候高低不平，最近的空位常常在 A 自己的水面或隧道口（探針：搬最近的那格要 13 秒才拉平）。
+   - 一池水搬一批就記下來：走過的格子 busy 步內不再從同一池走（一池水每一柱輪到就整池走一遍太貴：浪過後連著海的水道一步多 3.7 ms）；
+     沒得搬（已經平了）就 quiet 步內不再走。
+   - 太小的空位（濕沙縫裡，< minRoom 份）不算：一般的流法就會補滿，算了只會佔掉配對。
+   - 有沙的格子（沙 ≥ open）不算水：沙灘上噴了一層薄水，沙面那格（沙 100 左右）泡滿水也是「滿」的，
+     原本被當成深水，水壓在薄水膜上搬來搬去、搬進沙縫，噴完水多醒 4 秒（e2e E17 等睡著等到逾時）。 */
+const PRESSURE = { every: 8, budget: 3000, list: 2048, pairs: 64, max: 64, minRoom: 8, open: 32, minDiff: 0.1, busy: 5, quiet: 60 };
+function pressure(w, i, x, y, z) {
+  const D = w.D, A = w.A, L = w.L, NX = w.NX, NZ = w.NZ, NY = w.NY;
+  if (!w._pressure) w._pressure = { seen: new Uint32Array(w.N), q: new Int32Array(PRESSURE.budget + 8), stamp: 0,
+    cell: new Int32Array(PRESSURE.list), lv: new Float32Array(PRESSURE.list), ord: [],
+    memoId: new Uint32Array(256), memoFrom: new Int32Array(256), memoTo: new Int32Array(256), memoLv: new Float32Array(256) };
+  const pr = w._pressure, seen = pr.seen, q = pr.q, cell = pr.cell, lvs = pr.lv;
+  const lv0 = y - 0.5 + (D[i] + A[i]) / 255;
+  const b = i - L, st = seen[b], f = st & 255;
+  // 這池水剛搬過、或剛找過沒得搬：先不走。記號的步數比現在大（整平時 initBeach 把 tick 歸零）就不算，不然那一塊的水壓會停很久
+  if (st && pr.memoId[f] === st && w.tick >= pr.memoFrom[f] && w.tick < pr.memoTo[f] && lv0 <= pr.memoLv[f] + 0.05) return false;
+  const stamp = ++pr.stamp;
+  seen[b] = stamp; seen[i] = stamp;
+  let m = 0, head = 0, tail = 0;
+  cell[m] = i; lvs[m++] = lv0;
+  q[tail++] = b;
+  while (head < tail) {
+    const c = q[head++];
+    const cy = (c / L) | 0, r = c - cy * L, cz = (r / NX) | 0, cx = r - cz * NX;
+    for (let k = 0; k < 6; k++) {
+      let n, ny = cy;
+      if (k === 0) { if (cx === 0) continue; n = c - 1; }
+      else if (k === 1) { if (cx === NX - 1) continue; n = c + 1; }
+      else if (k === 2) { if (cz === 0) continue; n = c - NX; }
+      else if (k === 3) { if (cz === NZ - 1) continue; n = c + NX; }
+      else if (k === 4) { if (cy === 0) continue; n = c - L; ny = cy - 1; }
+      else { if (cy === NY - 1) continue; n = c + L; ny = cy + 1; }
+      if (seen[n] === stamp) continue;
+      seen[n] = stamp;
+      const room = 255 - D[n] - A[n];
+      if (room < PRESSURE.minRoom && D[n] < PRESSURE.open && ny < y) {   // 滿滿的水（濕沙會一份一份吸，差幾份也算滿）：接著走
+        if (tail >= PRESSURE.budget) { head = tail; break; }
+        q[tail++] = n;
+      } else if (m < PRESSURE.list && (room >= PRESSURE.minRoom || (A[n] && D[n] < 128 && (ny === NY - 1 || !A[n + L])))) {
+        cell[m] = n; lvs[m++] = ny - 0.5 + (D[n] + A[n]) / 255;   // 空位、水面：記下多高
+      }
+    }
+  }
+  const ord = pr.ord;
+  ord.length = m;
+  for (let k = 0; k < m; k++) ord[k] = k;
+  ord.sort((a, c) => lvs[a] - lvs[c]);
+  let lo = 0, hi = m - 1, moved = 0, pairs = 0;
+  while (lo < hi && pairs < PRESSURE.pairs) {
+    const ra = ord[lo], da = ord[hi], r = cell[ra], d = cell[da], diff = lvs[da] - lvs[ra];
+    if (diff <= PRESSURE.minDiff) break;
+    const room = 255 - D[r] - A[r];
+    if (room < PRESSURE.minRoom) { lo++; continue; }
+    if (!A[d] || D[d] >= 128 || (d < w.N - L && A[d + L])) { hi--; continue; }   // 水面才搬得出來
+    const t = Math.min(PRESSURE.max, room, A[d], Math.round(diff * 255 / 2));
+    if (t < 1) break;
+    A[d] -= t; A[r] += t; moved += t; pairs++;
+    touchWater(w, d); touchWater(w, r);
+    lo++; hi--;
+  }
+  const s = stamp & 255;
+  pr.memoId[s] = stamp; pr.memoFrom[s] = w.tick;
+  if (moved) { pr.memoTo[s] = w.tick + PRESSURE.busy; pr.memoLv[s] = Infinity; }
+  else { pr.memoTo[s] = w.tick + PRESSURE.quiet; pr.memoLv[s] = lv0; }
+  return moved > 0;
+}
+/* 一格水變了（不在算的這個區塊也一樣）：標水的網格重建、叫醒它的區塊 */
+function touchWater(w, n) {
+  const y = (n / w.L) | 0, r = n - y * w.L, z = (r / w.NX) | 0, x = r - z * w.NX;
+  markCell(w, x, y, z, true);
+  w.awake[((y >> 4) * w.CZ + (z >> 4)) * w.CX + (x >> 4)] = AWAKE_STEPS;
 }
 
 /* 往下滲（見 開發筆記 D033）：水窪底下的沙濕透了，水就穿過濕透的沙，往下找第一格還沒濕透的沙把它弄濕；

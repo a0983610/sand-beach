@@ -5,7 +5,7 @@
 (function () {
 'use strict';
 
-const VERSION = '0.6.0';     // 版本號只放這裡，每次 commit 都跳（見 開發筆記 D012）
+const VERSION = '0.7.0';     // 版本號只放這裡，每次 commit 都跳（見 開發筆記 D012）
 const SIM_HZ = 90;               // 模擬一秒跑幾步（沙一步最多掉一格）
 const MESH_BUDGET_MS = 7;        // 一幀最多花多久重建網格
 
